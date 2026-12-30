@@ -17,7 +17,8 @@ GN_SPRAY_MOD_NAME = "HoY_GN_SplashSpray"
 _KEY_MANAGED_NG = "hoy_water_managed_ng"
 _KEY_GROUP_KIND = "hoy_water_group_kind"
 _KEY_GRAPH_VERSION = "hoy_water_graph_version"
-_SPRAY_GRAPH_VERSION = 6
+_SPRAY_GRAPH_VERSION = 7
+MAX_SPRAY_CANDIDATES = 500_000
 _SPRAY_DROPLET_MAT_NAME = "HoY_SprayDropletMat"
 _REQUIRED_SPRAY_INPUT_TYPES: dict[str, str] = {
     "Geometry": "NodeSocketGeometry",
@@ -25,6 +26,7 @@ _REQUIRED_SPRAY_INPUT_TYPES: dict[str, str] = {
     "Domain Center X": "NodeSocketFloat",
     "Domain Center Y": "NodeSocketFloat",
     "Domain Size": "NodeSocketFloat",
+    "Active Radius": "NodeSocketFloat",
     "Start Frame": "NodeSocketInt",
     "Num Frames": "NodeSocketInt",
     "Loop Sequence": "NodeSocketBool",
@@ -551,13 +553,95 @@ def _get_or_create_droplet_material():
     return mat
 
 
-def _is_valid_managed_spray_group(ng, mode: str) -> bool:
+def _compute_active_spray_area(
+    target_obj,
+    *,
+    cx: float,
+    cy: float,
+    active_radius_m: float,
+) -> float:
+    """Compute world-space area of faces overlapping the active spray disk/box.
+
+    Includes the full area of any overlapping face (including a single giant ocean quad)
+    because GeometryNodeDistributePointsOnFaces distributes over entire selected faces.
+    """
+    mesh = getattr(target_obj, "data", None)
+    if mesh is None or len(mesh.polygons) == 0:
+        return 0.0
+    mw = target_obj.matrix_world
+    world_verts = [mw @ v.co for v in mesh.vertices]
+    use_box = float(active_radius_m) > 0.0
+    r = float(active_radius_m)
+    min_x = float(cx) - r
+    max_x = float(cx) + r
+    min_y = float(cy) - r
+    max_y = float(cy) + r
+
+    total_area = 0.0
+    for p in mesh.polygons:
+        verts = p.vertices
+        n_v = len(verts)
+        if n_v < 3:
+            continue
+        if use_box:
+            xs = [world_verts[vi].x for vi in verts]
+            ys = [world_verts[vi].y for vi in verts]
+            if max(xs) < min_x or min(xs) > max_x or max(ys) < min_y or min(ys) > max_y:
+                continue
+        v0 = world_verts[verts[0]]
+        for i in range(1, n_v - 1):
+            e1 = world_verts[verts[i]] - v0
+            e2 = world_verts[verts[i + 1]] - v0
+            total_area += 0.5 * e1.cross(e2).length
+    return total_area
+
+
+def _resolve_spray_fps(fps: float | None = None) -> float:
+    if fps is not None:
+        return max(1e-6, float(fps))
+    scene = getattr(bpy.context, "scene", None)
+    if scene is not None and getattr(scene, "render", None) is not None:
+        r_fps = float(getattr(scene.render, "fps", 24.0))
+        r_base = max(1e-6, float(getattr(scene.render, "fps_base", 1.0)))
+        return max(1e-6, r_fps / r_base)
+    return 24.0
+
+
+def _validate_spray_candidate_budget(
+    target_obj,
+    *,
+    cx: float,
+    cy: float,
+    active_radius_m: float,
+    spray_density: float,
+    fps: float | None = None,
+    max_candidates: int = MAX_SPRAY_CANDIDATES,
+) -> float:
+    eff_fps = _resolve_spray_fps(fps)
+    active_area = _compute_active_spray_area(
+        target_obj, cx=cx, cy=cy, active_radius_m=active_radius_m
+    )
+    est = active_area * max(0.0, float(spray_density)) / eff_fps
+    if est > float(max_candidates):
+        raise ValueError(
+            f"GN spray candidate budget exceeded on '{target_obj.name}': "
+            f"active_area={active_area:,.1f} m^2 * spray_density={float(spray_density):.1f} / "
+            f"fps={eff_fps:.2f} = {est:,.0f} candidate points/frame > limit {int(max_candidates):,}. "
+            "Lower spray_density, set offshore_fade_end_m / active_radius_m, or subdivide/crop "
+            "the active emitter patch so giant faces do not trigger massive allocations."
+        )
+    return est
+
+
+def _is_valid_managed_spray_group(ng, mode: str, *, tile_world_xy: bool = False) -> bool:
     if ng is None:
         return False
+    expected_ext_mode = "periodic" if tile_world_xy else mode
     if not (
         bool(ng.get(_KEY_MANAGED_NG))
         and ng.get(_KEY_GROUP_KIND) == "spray"
         and ng.get("hoy_water_boundary_mode") == mode
+        and ng.get("hoy_water_spray_ext_mode", mode) == expected_ext_mode
         and int(ng.get(_KEY_GRAPH_VERSION, 0)) == _SPRAY_GRAPH_VERSION
     ):
         return False
@@ -590,16 +674,18 @@ def _is_valid_managed_spray_group(ng, mode: str) -> bool:
     return True
 
 
-def _build_spray_node_group(mode: str = "periodic"):
+def _build_spray_node_group(mode: str = "periodic", *, tile_world_xy: bool = False):
     if mode not in ("periodic", "bounded"):
         raise ValueError(f"Unsupported boundary mode for spray rig: {mode!r}")
     base_name = GN_SPRAY_GROUP_PERIODIC if mode == "periodic" else GN_SPRAY_GROUP_BOUNDED
+    if tile_world_xy and mode == "bounded":
+        base_name = f"{base_name}_Tiled"
     fallback_name = f"{base_name}_HoY"
-    ext = "REPEAT" if mode == "periodic" else "EXTEND"
+    ext = "REPEAT" if (mode == "periodic" or tile_world_xy) else "EXTEND"
 
     for cand_name in (base_name, fallback_name):
         existing = bpy.data.node_groups.get(cand_name)
-        if _is_valid_managed_spray_group(existing, mode):
+        if _is_valid_managed_spray_group(existing, mode, tile_world_xy=tile_world_xy):
             return existing
 
     name = base_name if bpy.data.node_groups.get(base_name) is None else fallback_name
@@ -607,6 +693,7 @@ def _build_spray_node_group(mode: str = "periodic"):
     ng[_KEY_MANAGED_NG] = True
     ng[_KEY_GROUP_KIND] = "spray"
     ng["hoy_water_boundary_mode"] = mode
+    ng["hoy_water_spray_ext_mode"] = "periodic" if tile_world_xy else mode
     ng[_KEY_GRAPH_VERSION] = _SPRAY_GRAPH_VERSION
 
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
@@ -620,6 +707,9 @@ def _build_spray_node_group(mode: str = "periodic"):
     s_size = ng.interface.new_socket("Domain Size", in_out="INPUT", socket_type="NodeSocketFloat")
     s_size.default_value = 4.0
     s_size.min_value = 0.05
+    s_ar = ng.interface.new_socket("Active Radius", in_out="INPUT", socket_type="NodeSocketFloat")
+    s_ar.default_value = 0.0
+    s_ar.min_value = 0.0
 
     s_sf = ng.interface.new_socket("Start Frame", in_out="INPUT", socket_type="NodeSocketInt")
     s_sf.default_value = 1
@@ -768,9 +858,71 @@ def _build_spray_node_group(mode: str = "periodic"):
     links.new(g_in.outputs["Spray Density"], dens_dt.inputs[0])
     links.new(sim_in.outputs["Delta Time"], dens_dt.inputs[1])
 
+    # Pre-distribution spatial bound: restrict DistributePointsOnFaces to Active Radius
+    # around (Domain Center X, Domain Center Y) whenever Active Radius > 0.
+    pre_pos = nodes.new("GeometryNodeInputPosition")
+    pre_pos.location = (-1520, 140)
+    pre_sep = nodes.new("ShaderNodeSeparateXYZ")
+    pre_sep.location = (-1380, 140)
+    links.new(pre_pos.outputs["Position"], pre_sep.inputs["Vector"])
+
+    pre_dx = nodes.new("ShaderNodeMath")
+    pre_dx.operation = "SUBTRACT"
+    pre_dx.location = (-1240, 220)
+    links.new(pre_sep.outputs["X"], pre_dx.inputs[0])
+    links.new(g_in.outputs["Domain Center X"], pre_dx.inputs[1])
+    pre_adx = nodes.new("ShaderNodeMath")
+    pre_adx.operation = "ABSOLUTE"
+    pre_adx.location = (-1120, 220)
+    links.new(pre_dx.outputs["Value"], pre_adx.inputs[0])
+
+    pre_dy = nodes.new("ShaderNodeMath")
+    pre_dy.operation = "SUBTRACT"
+    pre_dy.location = (-1240, 120)
+    links.new(pre_sep.outputs["Y"], pre_dy.inputs[0])
+    links.new(g_in.outputs["Domain Center Y"], pre_dy.inputs[1])
+    pre_ady = nodes.new("ShaderNodeMath")
+    pre_ady.operation = "ABSOLUTE"
+    pre_ady.location = (-1120, 120)
+    links.new(pre_dy.outputs["Value"], pre_ady.inputs[0])
+
+    pre_in_x = nodes.new("FunctionNodeCompare")
+    pre_in_x.data_type = "FLOAT"
+    pre_in_x.operation = "LESS_EQUAL"
+    pre_in_x.location = (-980, 220)
+    links.new(pre_adx.outputs["Value"], pre_in_x.inputs["A"])
+    links.new(g_in.outputs["Active Radius"], pre_in_x.inputs["B"])
+
+    pre_in_y = nodes.new("FunctionNodeCompare")
+    pre_in_y.data_type = "FLOAT"
+    pre_in_y.operation = "LESS_EQUAL"
+    pre_in_y.location = (-980, 120)
+    links.new(pre_ady.outputs["Value"], pre_in_y.inputs["A"])
+    links.new(g_in.outputs["Active Radius"], pre_in_y.inputs["B"])
+
+    pre_in_box = nodes.new("FunctionNodeBooleanMath")
+    pre_in_box.operation = "AND"
+    pre_in_box.location = (-840, 170)
+    links.new(pre_in_x.outputs["Result"], pre_in_box.inputs[0])
+    links.new(pre_in_y.outputs["Result"], pre_in_box.inputs[1])
+
+    pre_rad_off = nodes.new("FunctionNodeCompare")
+    pre_rad_off.data_type = "FLOAT"
+    pre_rad_off.operation = "LESS_EQUAL"
+    pre_rad_off.location = (-840, 60)
+    pre_rad_off.inputs["B"].default_value = 0.0
+    links.new(g_in.outputs["Active Radius"], pre_rad_off.inputs["A"])
+
+    pre_sel = nodes.new("FunctionNodeBooleanMath")
+    pre_sel.operation = "OR"
+    pre_sel.location = (-700, 120)
+    links.new(pre_rad_off.outputs["Result"], pre_sel.inputs[0])
+    links.new(pre_in_box.outputs["Boolean"], pre_sel.inputs[1])
+
     dist_pts = nodes.new("GeometryNodeDistributePointsOnFaces")
     dist_pts.location = (-1000, -140)
     links.new(mesh_world.outputs["Geometry"], dist_pts.inputs["Mesh"])
+    links.new(pre_sel.outputs["Boolean"], dist_pts.inputs["Selection"])
     links.new(dens_dt.outputs["Value"], dist_pts.inputs["Density"])
     links.new(f_sw.outputs["Output"], dist_pts.inputs["Seed"])
 
@@ -1179,9 +1331,39 @@ def refresh_gn_spray_rig_inputs(
     start_frame: int,
     num_frames: int,
     is_loop: bool,
+    offshore_fade_end_m: float = 0.0,
+    tile_world_xy: bool = False,
+    active_radius_m: float | None = None,
+    fps: float | None = None,
+    max_candidates: int = MAX_SPRAY_CANDIDATES,
 ) -> None:
     """Update sequence/domain inputs and mode-matched immutable node group on an existing spray modifier."""
-    ng = _build_spray_node_group(mode)
+    eff_radius = (
+        max(0.0, float(active_radius_m))
+        if active_radius_m is not None
+        else max(0.0, float(offshore_fade_end_m))
+    )
+    # Read existing Spray Density if available for pre-distribution budget check.
+    cur_density = 2400.0
+    old_ng = getattr(mod, "node_group", None)
+    if old_ng is not None and hasattr(mod, "properties"):
+        for item in old_ng.interface.items_tree:
+            if getattr(item, "in_out", None) == "INPUT" and item.name == "Spray Density":
+                try:
+                    cur_density = float(mod.properties[item.identifier])
+                except Exception:  # noqa: BLE001
+                    pass
+                break
+    _validate_spray_candidate_budget(
+        target_obj,
+        cx=cx,
+        cy=cy,
+        active_radius_m=eff_radius,
+        spray_density=cur_density,
+        fps=fps,
+        max_candidates=max_candidates,
+    )
+    ng = _build_spray_node_group(mode, tile_world_xy=tile_world_xy)
     mod.node_group = ng
     id_map = {
         item.name: item.identifier
@@ -1193,6 +1375,7 @@ def refresh_gn_spray_rig_inputs(
         "Domain Center X": float(cx),
         "Domain Center Y": float(cy),
         "Domain Size": float(domain_size_m),
+        "Active Radius": float(eff_radius),
         "Start Frame": int(start_frame),
         "Num Frames": int(num_frames),
         "Loop Sequence": bool(is_loop),
@@ -1239,13 +1422,33 @@ def build_gn_spray_rig(
     gravity: float = 9.81,
     droplet_radius: float = 0.015,
     lifetime_s: float = 0.45,
+    offshore_fade_end_m: float = 0.0,
+    tile_world_xy: bool = False,
+    active_radius_m: float | None = None,
+    fps: float | None = None,
+    max_candidates: int = MAX_SPRAY_CANDIDATES,
 ):
     """Attach or update the managed Geometry Nodes ballistic splash-spray emitter on target_obj."""
     if target_obj is None or target_obj.type != "MESH":
         raise ValueError("target_obj must be a Mesh object.")
 
+    eff_radius = (
+        max(0.0, float(active_radius_m))
+        if active_radius_m is not None
+        else max(0.0, float(offshore_fade_end_m))
+    )
+    _validate_spray_candidate_budget(
+        target_obj,
+        cx=cx,
+        cy=cy,
+        active_radius_m=eff_radius,
+        spray_density=spray_density,
+        fps=fps,
+        max_candidates=max_candidates,
+    )
+
     mod = resolve_spray_modifier_for_rebuild(target_obj)
-    ng = _build_spray_node_group(mode)
+    ng = _build_spray_node_group(mode, tile_world_xy=tile_world_xy)
     if mod is None:
         mod = target_obj.modifiers.new(GN_SPRAY_MOD_NAME, type="NODES")
     mod.node_group = ng
@@ -1261,6 +1464,7 @@ def build_gn_spray_rig(
         "Domain Center X": float(cx),
         "Domain Center Y": float(cy),
         "Domain Size": float(domain_size_m),
+        "Active Radius": float(eff_radius),
         "Start Frame": int(start_frame),
         "Num Frames": int(num_frames),
         "Loop Sequence": bool(is_loop),

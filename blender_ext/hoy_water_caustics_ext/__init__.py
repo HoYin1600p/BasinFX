@@ -120,6 +120,18 @@ class HoyWaterCausticsProperties(bpy.types.PropertyGroup):
     dispersion: bpy.props.BoolProperty(name="Dispersion", default=False)
     dispersion_delta: bpy.props.FloatProperty(name="Dispersion Delta", default=0.004, min=0.0001, max=0.1)
     blur_px: bpy.props.FloatProperty(name="Blur (px)", default=0.65, min=0.0, max=16.0)
+    caustics_max_peak: bpy.props.FloatProperty(
+        name="Caustics Max Peak",
+        default=0.0,
+        min=0.0,
+        max=10000.0,
+        description="Soft-knee HDR peak cap during bake (0.0 disables; enabled values must be >= 1.5)",
+    )
+    grazing_blur_scale: bpy.props.BoolProperty(
+        name="Grazing Blur Scale",
+        default=False,
+        description="Scale caustics Gaussian blur radius at grazing sun elevations",
+    )
     sun_object: bpy.props.PointerProperty(
         name="Sun Object",
         type=bpy.types.Object,
@@ -245,6 +257,119 @@ class HoyWaterCausticsProperties(bpy.types.PropertyGroup):
     )
     absorption_density: bpy.props.FloatProperty(name="Absorption Density", default=1.0, min=0.0, max=50.0)
     apply_h3_cycles_preset: bpy.props.BoolProperty(name="Apply H3 Cycles Preset", default=True)
+
+    # Domain / Horizon (F3)
+    use_custom_center_xy: bpy.props.BoolProperty(
+        name="Use Custom Center XY",
+        default=False,
+        description="Override the world domain center XY during bake, apply, and GN spray",
+    )
+    domain_center_xy: bpy.props.FloatVectorProperty(
+        name="Domain Center XY",
+        size=2,
+        default=(0.0, 0.0),
+        description="World XY center used when Use Custom Center XY is enabled",
+    )
+    tile_world_xy: bpy.props.BoolProperty(
+        name="Tile World XY",
+        default=False,
+        description="Force REPEAT world-XY tiling for caustics, water, and spray",
+    )
+    offshore_fade_start_m: bpy.props.FloatProperty(
+        name="Offshore Fade Start (m)",
+        default=0.0,
+        min=0.0,
+        description="Radius from domain center where offshore fade begins",
+    )
+    offshore_fade_end_m: bpy.props.FloatProperty(
+        name="Offshore Fade End (m)",
+        default=0.0,
+        min=0.0,
+        description="Radius from domain center where caustics, waves, and foam fade to zero (0 disables)",
+    )
+
+    # Splices & Receivers (F2, F3, F4, F10)
+    splice_into_existing_material: bpy.props.BoolProperty(
+        name="Splice Into Floor Material",
+        default=False,
+        description="Non-destructively splice Beer-Lambert and caustics into existing floor material",
+    )
+    splice_apply_absorption: bpy.props.BoolProperty(
+        name="Splice Apply Absorption",
+        default=True,
+        description="Include Beer-Lambert absorption when splicing caustics into existing materials",
+    )
+    splice_into_existing_water: bpy.props.BoolProperty(
+        name="Splice Into Water Material",
+        default=False,
+        description="Clone and splice BasinFX normals, displacement, foam, and shadow bypass into existing water material",
+    )
+    water_normal_blend: bpy.props.FloatProperty(
+        name="Water Normal Blend",
+        default=0.85,
+        min=0.0,
+        max=1.0,
+        description="Blend factor between existing water normal and BasinFX wave normal when splicing",
+    )
+    receiver_collection: bpy.props.PointerProperty(
+        name="Receiver Collection",
+        type=bpy.types.Collection,
+        description="Optional collection of underwater receiver meshes to splice caustics into",
+    )
+    caustic_contrast: bpy.props.FloatProperty(
+        name="Caustic Contrast",
+        default=1.0,
+        min=0.1,
+        max=4.0,
+        description="Gamma contrast exponent applied to caustics inside splice node groups",
+    )
+    caustic_camera_max_peak: bpy.props.FloatProperty(
+        name="Camera Max Peak",
+        default=0.0,
+        min=0.0,
+        max=1000.0,
+        description="Camera-ray HDR peak cap (0.0 is uncapped; values in (0, 1) are clamped up to 1.0)",
+    )
+
+    # Multi-Lighting & Secondary Bake (F5)
+    secondary_output_dir: bpy.props.StringProperty(
+        name="Secondary Output Dir",
+        subtype="DIR_PATH",
+        default="",
+        description="Optional second baked sequence directory for blending golden-hour caustics",
+    )
+    caustic_golden_mix: bpy.props.FloatProperty(
+        name="Golden Mix",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        description="Blend factor between primary (0) and secondary/golden (1) caustic sequences",
+    )
+    lighting_preset_mode: bpy.props.EnumProperty(
+        name="Lighting Preset",
+        items=[
+            ("AUTO", "Auto", "Detect DAY/GOLDEN/NIGHT from sun object or world sky"),
+            ("DAY", "Day", "Full daytime caustic strength"),
+            ("GOLDEN", "Golden", "Golden-hour caustic blend"),
+            ("NIGHT", "Night", "Disable caustic strength and gobo energy"),
+        ],
+        default="AUTO",
+    )
+
+    # Water Surface Style & Normals (F9)
+    water_shader_style: bpy.props.EnumProperty(
+        name="Water Shader Style",
+        items=[
+            ("GLASS", "Glass", "Glass BSDF water surface"),
+            ("REFRACTION", "Refraction", "Refraction BSDF water surface"),
+        ],
+        default="GLASS",
+    )
+    auto_fix_open_water_normals: bpy.props.BoolProperty(
+        name="Auto-Fix Open Water Normals",
+        default=False,
+        description="Automatically flip downward-facing open-sheet water components to +Z world normal on apply",
+    )
 
     # Impact Contact Rig (Ripples, Foam, Splashes)
     impact_spots_json: bpy.props.StringProperty(
@@ -397,6 +522,8 @@ class HOY_PT_water_caustics(bpy.types.Panel):
         if props.dispersion:
             box.prop(props, "dispersion_delta")
         box.prop(props, "blur_px")
+        box.prop(props, "caustics_max_peak")
+        box.prop(props, "grazing_blur_scale")
         box.prop(props, "sun_object")
         if props.sun_object is None:
             box.prop(props, "sun_dir")
@@ -464,6 +591,41 @@ class HOY_PT_water_caustics(bpy.types.Panel):
         box.prop(props, "absorption_rgb")
         box.prop(props, "absorption_density")
         box.prop(props, "apply_h3_cycles_preset")
+
+        dbox = box.box()
+        dbox.label(text="Domain & Horizon")
+        dbox.prop(props, "use_custom_center_xy")
+        if props.use_custom_center_xy:
+            dbox.prop(props, "domain_center_xy")
+        dbox.prop(props, "tile_world_xy")
+        row = dbox.row(align=True)
+        row.prop(props, "offshore_fade_start_m")
+        row.prop(props, "offshore_fade_end_m")
+
+        wbox = box.box()
+        wbox.label(text="Water Style & Normals")
+        wbox.prop(props, "water_shader_style")
+        wbox.prop(props, "auto_fix_open_water_normals")
+        wbox.operator("hoy_water.fix_water_normals", icon="NORMALS_FACE")
+
+        sbox = box.box()
+        sbox.label(text="Splices & Receivers")
+        sbox.prop(props, "splice_into_existing_material")
+        if props.splice_into_existing_material:
+            sbox.prop(props, "splice_apply_absorption")
+        sbox.prop(props, "splice_into_existing_water")
+        if props.splice_into_existing_water:
+            sbox.prop(props, "water_normal_blend")
+        sbox.prop(props, "receiver_collection")
+        sbox.prop(props, "caustic_contrast")
+        sbox.prop(props, "caustic_camera_max_peak")
+
+        lbox = box.box()
+        lbox.label(text="Multi-Lighting")
+        lbox.prop(props, "secondary_output_dir")
+        lbox.prop(props, "caustic_golden_mix")
+        lbox.prop(props, "lighting_preset_mode")
+        lbox.operator("hoy_water.sync_lighting_preset", icon="LIGHT_SUN")
 
         col = layout.column(align=True)
         col.operator("hoy_water.bake_sequence", icon="RENDER_ANIMATION")

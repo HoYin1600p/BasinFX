@@ -20,11 +20,13 @@ from .config import (
     WaterCausticsError,
     config_from_dict,
     config_to_dict,
+    sun_dir_from_sky_angles,
 )
 from .exr_io import (
     bake_sequence_to_dir,
     dumps_strict_json,
     loads_strict_json,
+    relight_sequence_from_dir,
     write_json_atomic,
 )
 from .presets import (
@@ -82,6 +84,16 @@ def _build_parser() -> _NonExitingArgumentParser:
     p_bake = sub.add_parser("bake", help="Bake height, normal, and caustics EXR sequences.")
     p_bake.add_argument("--config", default=None, help="Optional base config JSON path.")
     p_bake.add_argument("--preset", default=None, help="Optional built-in preset name.")
+    p_bake.add_argument(
+        "--relight-from",
+        default=None,
+        help="Relight an existing bake directory with new sun/optics without re-running wave PDE or foam.",
+    )
+    p_bake.add_argument(
+        "--allow-in-place-relight",
+        action="store_true",
+        help="Allow --relight-from to target the same directory as --out (also requires --overwrite).",
+    )
     p_bake.add_argument("--out", required=True, help="Output directory path.")
     p_bake.add_argument("--overwrite", action="store_true", help="Overwrite owned output dir.")
     p_bake.add_argument("--bathymetry", default=None, help="Optional downward depth EXR path.")
@@ -110,8 +122,36 @@ def _build_parser() -> _NonExitingArgumentParser:
     p_bake.add_argument("--rays-per-cell", type=int, default=None)
     p_bake.add_argument("--dispersion", action=argparse.BooleanOptionalAction, default=None)
     p_bake.add_argument("--dispersion-delta", type=float, default=None)
-    p_bake.add_argument("--sun-dir", default=None, help="Comma-separated sx,sy,sz direction.")
+    p_bake.add_argument(
+        "--sun-dir",
+        default=None,
+        help="Comma-separated sx,sy,sz downward ray direction (use --sun-dir=-0.61,-0.33,-0.72 with '=' when sx < 0).",
+    )
+    p_bake.add_argument(
+        "--sun-elevation",
+        type=float,
+        default=None,
+        help="Sun elevation in degrees (> 2.866 to 90.0; matches Cycles SkyTexture sun_elevation).",
+    )
+    p_bake.add_argument(
+        "--sun-rotation",
+        type=float,
+        default=None,
+        help="Sun rotation in degrees (matches Cycles SkyTexture sun_rotation; requires --sun-elevation, defaults to 0.0).",
+    )
     p_bake.add_argument("--blur-px", type=float, default=None)
+    p_bake.add_argument(
+        "--caustics-max-peak",
+        type=float,
+        default=None,
+        help="Optional soft-knee HDR caustic peak cap (>= 1.5, e.g. 12.0 for low grazing sun).",
+    )
+    p_bake.add_argument(
+        "--grazing-blur-scale",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Auto-scale Gaussian splat blur_px at low sun elevations (< 45 deg).",
+    )
     p_bake.add_argument("--bit-depth", choices=("float32", "float16"), default=None)
     p_bake.add_argument("--compression", choices=("zips", "zip"), default=None)
     p_bake.add_argument("--max-dda-steps", type=int, default=None)
@@ -187,6 +227,69 @@ def _parse_wake_waypoints(raw_json: str) -> list[dict[str, float]]:
     return waypoints
 
 
+def _resolve_sun_dir_args(args: argparse.Namespace) -> list[float] | None:
+    has_vec = args.sun_dir is not None
+    has_elev = args.sun_elevation is not None
+    has_rot = args.sun_rotation is not None
+    if has_vec and (has_elev or has_rot):
+        raise ConfigValidationError(
+            "Cannot combine --sun-dir with --sun-elevation or --sun-rotation."
+        )
+    if has_rot and not has_elev:
+        raise ConfigValidationError("--sun-rotation requires --sun-elevation.")
+    if has_vec:
+        return _parse_sun_dir(args.sun_dir)
+    if has_elev:
+        rot = 0.0 if args.sun_rotation is None else args.sun_rotation
+        return list(sun_dir_from_sky_angles(args.sun_elevation, rot))
+    return None
+
+
+_RELIGHT_DISALLOWED_FLAGS: tuple[tuple[str, str], ...] = (
+    ("preset", "--preset"),
+    ("config", "--config"),
+    ("surface_height", "--surface-height"),
+    ("resolution", "--resolution"),
+    ("num_frames", "--num-frames"),
+    ("start_frame", "--start-frame"),
+    ("fps", "--fps"),
+    ("mode", "--mode"),
+    ("domain_size", "--domain-size"),
+    ("wave_speed", "--wave-speed"),
+    ("damping", "--damping"),
+    ("substeps", "--substeps"),
+    ("auto_substep", "--auto-substep"),
+    ("loop", "--loop"),
+    ("warmup_frames", "--warmup-frames"),
+    ("seed", "--seed"),
+    ("spectrum", "--spectrum"),
+    ("spectrum_modes", "--spectrum-modes"),
+    ("spectrum_max_k", "--spectrum-max-k"),
+    ("spectrum_amp", "--spectrum-amp"),
+    ("rain", "--rain"),
+    ("rain_rate", "--rain-rate"),
+    ("rain_radius", "--rain-radius"),
+    ("rain_amp", "--rain-amp"),
+    ("jet", "--jet"),
+    ("jet_x", "--jet-x"),
+    ("jet_y", "--jet-y"),
+    ("jet_radius", "--jet-radius"),
+    ("jet_amp", "--jet-amp"),
+    ("jet_freq", "--jet-freq"),
+    ("jet_phase", "--jet-phase"),
+    ("no_wake", "--no-wake"),
+    ("wake_json", "--wake-json"),
+    ("wake_radius", "--wake-radius"),
+    ("wake_amp", "--wake-amp"),
+    ("foam_steepness", "--foam-steepness"),
+    ("foam_curvature", "--foam-curvature"),
+    ("foam_decay", "--foam-decay"),
+    ("foam_shore_depth", "--foam-shore-depth"),
+    ("foam_splash_threshold", "--foam-splash-threshold"),
+    ("foam_advect", "--foam-advect"),
+)
+
+
 def _apply_bake_overrides(base: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     cfg = dict(base)
     for section in ("initial_spectrum", "rain", "jet", "wake", "foam"):
@@ -220,6 +323,8 @@ def _apply_bake_overrides(base: dict[str, Any], args: argparse.Namespace) -> dic
         "dispersion": "dispersion",
         "dispersion_delta": "dispersion_delta",
         "blur_px": "blur_px",
+        "caustics_max_peak": "caustics_max_peak",
+        "grazing_blur_scale": "grazing_blur_scale",
         "bit_depth": "bit_depth",
         "compression": "compression",
         "max_dda_steps": "max_dda_steps",
@@ -229,8 +334,9 @@ def _apply_bake_overrides(base: dict[str, Any], args: argparse.Namespace) -> dic
         if val is not None:
             cfg[key] = val
 
-    if args.sun_dir is not None:
-        cfg["sun_dir"] = _parse_sun_dir(args.sun_dir)
+    resolved_sun = _resolve_sun_dir_args(args)
+    if resolved_sun is not None:
+        cfg["sun_dir"] = resolved_sun
 
     if args.spectrum is not None:
         cfg["initial_spectrum"]["enabled"] = bool(args.spectrum)
@@ -360,20 +466,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "bake":
-            if args.preset is not None and args.config is not None:
-                raise ConfigValidationError(
-                    "Cannot combine --preset with --config; use --preset with CLI flag overrides, "
-                    "or export a base JSON via dump-default-config --preset."
-                )
-            if args.preset is not None:
-                base_dict = preset_config_dict(args.preset)
-            elif args.config is not None:
-                base_dict = _load_config_file(args.config)
-            else:
-                base_dict = config_to_dict(SimulationConfig())
-            merged = _apply_bake_overrides(base_dict, args)
-            cfg = config_from_dict(merged)
-
             progress_cb = None
             if not args.quiet:
                 last_pct = [-1]
@@ -387,19 +479,83 @@ def main(argv: Sequence[str] | None = None) -> int:
                 progress_cb = _progress
 
             warnings_out: list[str] = []
-            manifest = bake_sequence_to_dir(
-                cfg,
-                args.out,
-                overwrite=bool(args.overwrite),
-                bathymetry_path=args.bathymetry,
-                surface_height_path=args.surface_height,
-                config_source_path=args.config,
-                progress_cb=progress_cb,
-                warnings_out=warnings_out,
-            )
+            if args.relight_from is not None:
+                bad_flags: list[str] = []
+                for attr, flag in _RELIGHT_DISALLOWED_FLAGS:
+                    val = getattr(args, attr)
+                    if isinstance(val, bool):
+                        if val:
+                            bad_flags.append(flag)
+                    elif val is not None:
+                        bad_flags.append(flag)
+                if bad_flags:
+                    raise ConfigValidationError(
+                        f"Cannot combine --relight-from with wave/domain/emitter/config flag(s): "
+                        f"{', '.join(bad_flags)}."
+                    )
+                resolved_sun = _resolve_sun_dir_args(args)
+                relight_overrides: dict[str, Any] = {}
+                relight_map = {
+                    "depth": "depth_m",
+                    "ior": "ior",
+                    "rays_per_cell": "rays_per_cell_axis",
+                    "dispersion": "dispersion",
+                    "dispersion_delta": "dispersion_delta",
+                    "blur_px": "blur_px",
+                    "caustics_max_peak": "caustics_max_peak",
+                    "grazing_blur_scale": "grazing_blur_scale",
+                    "bit_depth": "bit_depth",
+                    "compression": "compression",
+                    "max_dda_steps": "max_dda_steps",
+                }
+                for attr, key in relight_map.items():
+                    val = getattr(args, attr)
+                    if val is not None:
+                        relight_overrides[key] = val
+                manifest = relight_sequence_from_dir(
+                    args.relight_from,
+                    args.out,
+                    sun_dir=resolved_sun,
+                    overrides=relight_overrides or None,
+                    overwrite=bool(args.overwrite),
+                    allow_in_place=bool(args.allow_in_place_relight),
+                    bathymetry_path=args.bathymetry,
+                    include_foam=args.foam,
+                    progress_cb=progress_cb,
+                    warnings_out=warnings_out,
+                )
+            else:
+                if args.allow_in_place_relight:
+                    raise ConfigValidationError(
+                        "--allow-in-place-relight requires --relight-from."
+                    )
+                if args.preset is not None and args.config is not None:
+                    raise ConfigValidationError(
+                        "Cannot combine --preset with --config; use --preset with CLI flag overrides, "
+                        "or export a base JSON via dump-default-config --preset."
+                    )
+                if args.preset is not None:
+                    base_dict = preset_config_dict(args.preset)
+                elif args.config is not None:
+                    base_dict = _load_config_file(args.config)
+                else:
+                    base_dict = config_to_dict(SimulationConfig())
+                merged = _apply_bake_overrides(base_dict, args)
+                cfg = config_from_dict(merged)
+                manifest = bake_sequence_to_dir(
+                    cfg,
+                    args.out,
+                    overwrite=bool(args.overwrite),
+                    bathymetry_path=args.bathymetry,
+                    surface_height_path=args.surface_height,
+                    config_source_path=args.config,
+                    progress_cb=progress_cb,
+                    warnings_out=warnings_out,
+                )
+
+            for w in warnings_out:
+                print(f"Warning: {w}", file=sys.stderr, flush=True)
             if not args.quiet:
-                for w in warnings_out:
-                    print(f"Warning: {w}", file=sys.stderr, flush=True)
                 sys.stdout.write(
                     dumps_strict_json(
                         {

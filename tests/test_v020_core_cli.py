@@ -1,0 +1,682 @@
+"""Tests for BasinFX v0.2.0 core physics, optics, foam, presets, relight, and CLI."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
+sys.dont_write_bytecode = True
+
+import numpy as np  # noqa: E402
+
+import hoy_water_caustics as hwc  # noqa: E402
+from hoy_water_caustics import (  # noqa: E402
+    MIN_SUN_ELEVATION_DEG,
+    ConfigValidationError,
+    EmitterRainConfig,
+    FoamConfig,
+    InitialSpectrumConfig,
+    OutputDirectoryUnsafeError,
+    SimulationConfig,
+    apply_soft_knee_cap,
+    cli,
+    config_from_dict,
+    config_to_dict,
+    effective_caustics_blur_px,
+    get_preset,
+    sky_angles_from_sun_dir,
+    sun_dir_from_sky_angles,
+)
+from hoy_water_caustics.caustics import FrameOpticsStepper  # noqa: E402
+from hoy_water_caustics.exr_io import (  # noqa: E402
+    BakeSession,
+    RelightSession,
+    bake_sequence_to_dir,
+    read_exr,
+    relight_sequence_from_dir,
+    write_exr,
+)
+from hoy_water_caustics.foam import FoamAccumulator  # noqa: E402
+from hoy_water_caustics.solver import IncrementalWaveSimulator  # noqa: E402
+
+
+def _run_cli(args: list[str]) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = cli.main(args)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class TestV020VersionAndCompat(unittest.TestCase):
+    def test_version_bump_to_0_2_0(self) -> None:
+        self.assertEqual(hwc.__version__, "0.2.0")
+        pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('version = "0.2.0"', pyproject)
+        from hoy_water_caustics import exr_io
+
+        with mock.patch.dict(sys.modules, {"hoy_water_caustics": None}):
+            self.assertEqual(exr_io._get_generator_version(), "0.2.0")
+
+    def test_legacy_v010_config_dict_and_positional_compat(self) -> None:
+        legacy = config_to_dict(SimulationConfig(resolution=32, num_frames=2))
+        legacy.pop("caustics_max_peak")
+        legacy.pop("grazing_blur_scale")
+        cfg = config_from_dict(legacy)
+        self.assertIsNone(cfg.caustics_max_peak)
+        self.assertFalse(cfg.grazing_blur_scale)
+
+        # Verify positional construction through foam field still works unchanged.
+        pos_cfg = SimulationConfig(
+            32, 2, 1, 24.0, "periodic", 4.0, 1.4, 1.1, 0.65, 2, True, True, 2, 42,
+            1.333, 1, False, 0.004, (0.0, 0.0, -1.0), 0.65, "float32", "zips", 65536,
+            None, None,
+            InitialSpectrumConfig(),
+            EmitterRainConfig(enabled=False),
+        )
+        self.assertIsNone(pos_cfg.caustics_max_peak)
+        self.assertFalse(pos_cfg.grazing_blur_scale)
+        pos_cfg.validate()
+
+
+class TestF1SkyAnglesAndCli(unittest.TestCase):
+    def test_issue_vectors_zenith_bounds_and_night_roundtrip(self) -> None:
+        # Exports present
+        self.assertAlmostEqual(MIN_SUN_ELEVATION_DEG, math.degrees(math.asin(0.05)), places=12)
+
+        v1 = sun_dir_from_sky_angles(46.0, 62.0)
+        for a, b in zip(v1, (-0.61335, -0.32612, -0.71934)):
+            self.assertAlmostEqual(a, b, places=5)
+        e1, r1 = sky_angles_from_sun_dir(v1)
+        self.assertAlmostEqual(e1, 46.0, places=9)
+        self.assertAlmostEqual(r1, 62.0, places=9)
+
+        v2 = sun_dir_from_sky_angles(7.5, 98.0)
+        for a, b in zip(v2, (-0.98180, 0.13798, -0.13053)):
+            self.assertAlmostEqual(a, b, places=5)
+        e2, r2 = sky_angles_from_sun_dir(v2)
+        self.assertAlmostEqual(e2, 7.5, places=9)
+        self.assertAlmostEqual(r2, 98.0, places=9)
+
+        # Exact zenith
+        self.assertEqual(sun_dir_from_sky_angles(90.0, 123.0), (0.0, 0.0, -1.0))
+        ez, rz = sky_angles_from_sun_dir((0.0, 0.0, -1.0))
+        self.assertEqual(ez, 90.0)
+        self.assertEqual(rz, 0.0)
+
+        # Rotation wrapping
+        self.assertAlmostEqual(sky_angles_from_sun_dir(sun_dir_from_sky_angles(30.0, -90.0))[1], 270.0, places=9)
+        self.assertAlmostEqual(sky_angles_from_sun_dir(sun_dir_from_sky_angles(30.0, 450.0))[1], 90.0, places=9)
+
+        # Boundary checks: exact min rejected, 2.866 accepted, >90 rejected
+        with self.assertRaises(ConfigValidationError):
+            sun_dir_from_sky_angles(MIN_SUN_ELEVATION_DEG, 0.0)
+        with self.assertRaises(ConfigValidationError):
+            sun_dir_from_sky_angles(2.0, 0.0)
+        with self.assertRaises(ConfigValidationError):
+            sun_dir_from_sky_angles(90.1, 0.0)
+        with self.assertRaises(ConfigValidationError):
+            sun_dir_from_sky_angles(True, 0.0)  # type: ignore[arg-type]
+        with self.assertRaises(ConfigValidationError):
+            sun_dir_from_sky_angles(float("nan"), 0.0)
+        v_min_ok = sun_dir_from_sky_angles(2.866, 0.0)
+        self.assertLess(v_min_ok[2], -0.05)
+
+        # Night vector remains inspectable (signed elevation in [-90, 90]).
+        night_z = math.sin(math.radians(2.2))
+        night_xy = math.cos(math.radians(2.2))
+        en, rn = sky_angles_from_sun_dir((-night_xy * math.sin(math.radians(40.0)), -night_xy * math.cos(math.radians(40.0)), night_z))
+        self.assertAlmostEqual(en, -2.2, places=9)
+        self.assertAlmostEqual(rn, 40.0, places=9)
+
+    def test_cli_sun_dir_equals_and_sky_flags_mutual_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # Negative-X = syntax
+            out_eq = tdir / "eq_bake"
+            rc, _stdout, _stderr = _run_cli([
+                "bake", "--resolution", "16", "--num-frames", "1", "--warmup-frames", "0",
+                "--rays-per-cell", "1", "--sun-dir=-0.61335,-0.32612,-0.71934",
+                "--out", str(out_eq), "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m_eq = json.loads((out_eq / "manifest.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(m_eq["config"]["sun_dir"][0], -0.61335, places=5)
+
+            # --sun-elevation + --sun-rotation
+            out_sky = tdir / "sky_bake"
+            rc, _stdout, _stderr = _run_cli([
+                "bake", "--resolution", "16", "--num-frames", "1", "--warmup-frames", "0",
+                "--rays-per-cell", "1", "--sun-elevation", "46.0", "--sun-rotation", "62.0",
+                "--out", str(out_sky), "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m_sky = json.loads((out_sky / "manifest.json").read_text(encoding="utf-8"))
+            for a, b in zip(m_sky["config"]["sun_dir"], (-0.61335, -0.32612, -0.71934)):
+                self.assertAlmostEqual(a, b, places=5)
+
+            # --sun-elevation alone defaults rotation to 0.0
+            out_rot0 = tdir / "rot0_bake"
+            rc, _stdout, _stderr = _run_cli([
+                "bake", "--resolution", "16", "--num-frames", "1", "--warmup-frames", "0",
+                "--rays-per-cell", "1", "--sun-elevation", "45.0",
+                "--out", str(out_rot0), "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m_r0 = json.loads((out_rot0 / "manifest.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(m_r0["config"]["sun_dir"][0], 0.0, places=9)
+            self.assertAlmostEqual(m_r0["config"]["sun_dir"][1], -math.sqrt(0.5), places=6)
+
+            # Mutual exclusion & missing elevation -> exit 2
+            for bad_args in (
+                ["--sun-dir=0,0,-1", "--sun-elevation", "45.0"],
+                ["--sun-dir=0,0,-1", "--sun-rotation", "10.0"],
+                ["--sun-rotation", "10.0"],
+                ["--sun-elevation", "2.865"],
+            ):
+                rc, _out, _err = _run_cli([
+                    "bake", "--resolution", "16", "--num-frames", "1", "--warmup-frames", "0",
+                    "--rays-per-cell", "1", *bad_args, "--out", str(tdir / "bad"), "--quiet",
+                ])
+                self.assertEqual(rc, 2, f"Expected exit 2 for {bad_args}")
+
+
+class TestF6F11SoftKneeAndGrazingBlur(unittest.TestCase):
+    def test_validation_and_grazing_blur_scaling(self) -> None:
+        for bad_cap in (True, False, float("nan"), float("inf"), 1.0, 1.49, 0.0, -5.0):
+            with self.assertRaises(ConfigValidationError):
+                SimulationConfig(resolution=16, num_frames=1, caustics_max_peak=bad_cap).validate()  # type: ignore[arg-type]
+
+        # Grazing blur scaling
+        sun_46 = sun_dir_from_sky_angles(46.0, 62.0)
+        sun_75 = sun_dir_from_sky_angles(7.5, 98.0)
+        c_off = SimulationConfig(resolution=16, num_frames=1, blur_px=0.55, sun_dir=sun_75, grazing_blur_scale=False)
+        self.assertEqual(effective_caustics_blur_px(c_off), 0.55)
+        c_zero = SimulationConfig(resolution=16, num_frames=1, blur_px=0.0, sun_dir=sun_75, grazing_blur_scale=True)
+        self.assertEqual(effective_caustics_blur_px(c_zero), 0.0)
+        c_high = SimulationConfig(resolution=16, num_frames=1, blur_px=0.55, sun_dir=sun_46, grazing_blur_scale=True)
+        self.assertAlmostEqual(effective_caustics_blur_px(c_high), 0.55, places=12)
+        c_low = SimulationConfig(resolution=16, num_frames=1, blur_px=0.55, sun_dir=sun_75, grazing_blur_scale=True)
+        expected_low = 0.55 * math.sqrt(math.sin(math.radians(45.0)) / abs(sun_75[2]))
+        self.assertAlmostEqual(effective_caustics_blur_px(c_low), expected_low, places=9)
+        c_clamp = SimulationConfig(resolution=16, num_frames=1, blur_px=12.0, sun_dir=sun_75, grazing_blur_scale=True)
+        self.assertEqual(effective_caustics_blur_px(c_clamp), 16.0)
+
+    def test_soft_knee_c1_monotonic_mean_preservation_and_sparse_cases(self) -> None:
+        # C1 continuity at K = max(1.0, 0.75 * M)
+        m = 10.0
+        k = 7.5
+        eps = 1e-6
+        xs = np.array([k - eps, k, k + eps], dtype=np.float64)
+        ys, lift, res = apply_soft_knee_cap(xs, m, preserve_mean=False)
+        self.assertEqual(lift, 0.0)
+        self.assertEqual(res, 0.0)
+        self.assertAlmostEqual(ys[1], k, places=12)
+        slope_l = (ys[1] - ys[0]) / eps
+        slope_r = (ys[2] - ys[1]) / eps
+        self.assertAlmostEqual(slope_l, 1.0, places=5)
+        self.assertAlmostEqual(slope_r, 1.0, places=5)
+
+        # Monotonicity & upper bound
+        grid = np.linspace(0.0, 500.0, 1001, dtype=np.float64)
+        capped, _, _ = apply_soft_knee_cap(grid, m, preserve_mean=False)
+        self.assertTrue(bool(np.all(np.diff(capped) >= 0.0)))
+        self.assertLessEqual(float(np.max(capped)), m)
+
+        # Exact closed-form convex lift on mean=1.0 heavy-tail field (96% 0.2, 4% 20.2)
+        heavy = np.full(100, 0.2, dtype=np.float64)
+        heavy[:4] = 20.2
+        self.assertAlmostEqual(float(np.mean(heavy)), 1.0, places=12)
+        lifted, alpha, res_e = apply_soft_knee_cap(heavy, m, preserve_mean=True)
+        self.assertGreater(alpha, 0.0)
+        self.assertAlmostEqual(float(np.mean(lifted)), 1.0, places=12)
+        self.assertAlmostEqual(res_e, 0.0, places=12)
+        self.assertLessEqual(float(np.max(lifted)), m)
+
+        # Near-one cap works cleanly inside apply_soft_knee_cap
+        near, alpha_n, res_n = apply_soft_knee_cap(heavy, 1.2, preserve_mean=True)
+        self.assertGreater(alpha_n, 0.0)
+        self.assertLessEqual(float(np.max(near)), 1.2)
+        self.assertAlmostEqual(float(np.mean(near)), 1.0, places=12)
+        self.assertAlmostEqual(res_n, 0.0, places=12)
+
+        # Partially wet mask keeps dry cells strictly zero (no lifting)
+        wet = np.ones_like(heavy, dtype=bool)
+        wet[50:] = False
+        partial, alpha_p, _ = apply_soft_knee_cap(heavy, m, preserve_mean=True, wet_mask=wet)
+        self.assertEqual(alpha_p, 0.0)
+        self.assertTrue(bool(np.all(partial[~wet] == 0.0)))
+
+        # Reject bool/non-finite/<=1.0
+        for bad in (True, float("nan"), float("inf"), 1.0, 0.5):
+            with self.assertRaises(ConfigValidationError):
+                apply_soft_knee_cap(grid, bad)  # type: ignore[arg-type]
+
+    def test_peak_warning_fixture_and_capped_relight(self) -> None:
+        base = get_preset("tropical_lagoon").config
+        sun_75 = sun_dir_from_sky_angles(7.5, 98.0)
+        cfg = replace(
+            base,
+            resolution=256,
+            num_frames=1,
+            rays_per_cell_axis=1,
+            dispersion=False,
+            blur_px=0.55,
+            sun_dir=sun_75,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            uncapped_dir = tdir / "uncapped"
+            rc, _out, err = _run_cli([
+                "bake",
+                "--preset", "tropical_lagoon",
+                "--resolution", "256",
+                "--num-frames", "1",
+                "--rays-per-cell", "1",
+                "--no-dispersion",
+                "--blur-px", "0.55",
+                "--sun-elevation", "7.5",
+                "--sun-rotation", "98.0",
+                "--out", str(uncapped_dir),
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m = json.loads((uncapped_dir / "manifest.json").read_text(encoding="utf-8"))
+            peak = m["stats"]["caustics_peak_max"]
+            self.assertGreater(peak, 25.0)
+            self.assertAlmostEqual(peak, 30.59, delta=0.5)
+            self.assertIn("peak_warning", m["stats"])
+            self.assertIn("Warning:", err)
+            self.assertIn("25.0x", err)
+
+            # Capped relight enforces <= 10.0 and preserves mean ~ 1.0 with separate lift alpha.
+            capped_dir = tdir / "capped"
+            m_cap = relight_sequence_from_dir(
+                uncapped_dir,
+                capped_dir,
+                overrides={"caustics_max_peak": 10.0},
+            )
+            self.assertLessEqual(m_cap["stats"]["caustics_peak_max"], 10.0)
+            self.assertNotIn("peak_warning", m_cap["stats"])
+            f0 = m_cap["stats"]["frames"][0]
+            self.assertAlmostEqual(f0["caustics_mean"], 1.0, delta=1e-3)
+            self.assertIn("soft_knee_lift_alpha", f0)
+            self.assertGreater(f0["soft_knee_lift_alpha"], 0.0)
+
+            # Low cap (< 4.0) emits warning.
+            low_warns: list[str] = []
+            relight_sequence_from_dir(
+                uncapped_dir,
+                tdir / "low_cap",
+                overrides={"caustics_max_peak": 2.0},
+                warnings_out=low_warns,
+            )
+            self.assertTrue(any("below 4.0" in w for w in low_warns))
+
+            # Verify grazing blur scaling reduces peak on uncapped fixture.
+            cfg_scaled = replace(cfg, grazing_blur_scale=True)
+            m_sc = bake_sequence_to_dir(cfg_scaled, tdir / "scaled")
+            self.assertLess(m_sc["stats"]["caustics_peak_max"], peak)
+
+
+class TestF7FoamCalibrationAndWarmupFastPath(unittest.TestCase):
+    def test_preset_thresholds_and_lagoon_cove_calibration(self) -> None:
+        # calm_pool untouched
+        calm = get_preset("calm_pool").config.foam
+        self.assertEqual((calm.steepness_threshold, calm.curvature_threshold, calm.splash_threshold), (0.25, 8.0, 0.45))
+        lagoon = get_preset("tropical_lagoon").config.foam
+        self.assertEqual((lagoon.steepness_threshold, lagoon.curvature_threshold, lagoon.decay_per_s, lagoon.shore_depth_m, lagoon.splash_threshold), (0.14, 0.85, 1.5, 0.22, 0.25))
+        cove = get_preset("shallow_cove").config.foam
+        self.assertEqual((cove.steepness_threshold, cove.curvature_threshold, cove.decay_per_s, cove.shore_depth_m, cove.splash_threshold), (0.14, 1.35, 1.6, 0.25, 0.25))
+        pond = get_preset("murky_pond").config.foam
+        self.assertEqual((pond.steepness_threshold, pond.curvature_threshold, pond.decay_per_s, pond.shore_depth_m, pond.splash_threshold), (0.14, 2.0, 1.5, 0.16, 0.28))
+
+        for name in ("tropical_lagoon", "shallow_cove"):
+            p = get_preset(name).config
+            cfg = replace(p, resolution=256, foam=replace(p.foam, enabled=True))
+            sim = IncrementalWaveSimulator(cfg)
+            acc = FoamAccumulator(cfg, cfg.validate())
+            acc.warmup_ambient_loop(sim.schedule, sim.x_grid, sim.y_grid)
+            cmax = 0.0
+            means = []
+            for _ in range(cfg.num_frames):
+                f = None
+                while f is None:
+                    f = sim.step_unit(max_elapsed_s=1.0)
+                r = acc.step_frame(f.height_m)
+                cmax = max(cmax, r.crest_max)
+                means.append(float(np.mean(r.foam_rgb[..., 0])))
+            self.assertGreater(cmax, 0.0)
+            self.assertLess(cmax, 0.8)
+            self.assertLess(float(np.mean(means)), 0.08)
+
+    def test_analytical_skip_and_early_exit_match_full_warmup_exact(self) -> None:
+        # Sub-threshold ambient reproducer: quiet ambient skips crest warmup yet MUST produce
+        # identical frame-1 splash_max == 1.0 by seeding _prev_height at exact T_clip!
+        cfg = SimulationConfig(
+            resolution=32,
+            num_frames=4,
+            fps=24.0,
+            mode="periodic",
+            domain_size_m=4.0,
+            wave_speed_m_s=0.02,
+            loop=True,
+            initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=1, max_wavenumber=1, amplitude_m=0.01),
+            rain=EmitterRainConfig(enabled=False),
+            foam=FoamConfig(enabled=True),
+        )
+        stepping = cfg.validate()
+        sim = IncrementalWaveSimulator(cfg)
+        b_slope, b_curv, _b_v = sim.schedule.ambient_foam_bounds()
+        self.assertLess(b_slope, cfg.foam.steepness_threshold)
+        self.assertLess(b_curv, cfg.foam.curvature_threshold)
+
+        # Reference full warmup (bypass analytical skip)
+        acc_ref = FoamAccumulator(cfg, stepping)
+        dt = stepping.dt_frame_s
+        n = cfg.num_frames
+        warm_count = min(4 * n, max(8, math.ceil(5.0 / max(cfg.foam.decay_per_s * dt, 1e-4))))
+        buf = np.empty((32, 32), dtype=np.float64)
+        for s in range(warm_count):
+            k = (n - warm_count + s) % n
+            sim.schedule.evaluate_ambient(float(k + 1) * dt, sim.x_grid, sim.y_grid, out=buf)
+            acc_ref.observe_warmup_frame(buf)
+
+        # Analytical skip path
+        acc_skip = FoamAccumulator(cfg, stepping)
+        wt = acc_skip.prepare_ambient_warmup(sim.schedule, sim.x_grid, sim.y_grid, loop=True)
+        self.assertEqual(wt, 0)
+        self.assertTrue(acc_skip._warmup_skipped_subthreshold)
+
+        # Early exit path (pretend triangle bounds were too loose by masking ambient_foam_bounds)
+        acc_early = FoamAccumulator(cfg, stepping)
+        with mock.patch.object(sim.schedule, "ambient_foam_bounds", return_value=(99.0, 99.0, 99.0)):
+            wt_e = acc_early.prepare_ambient_warmup(sim.schedule, sim.x_grid, sim.y_grid, loop=True)
+            self.assertEqual(wt_e, warm_count)
+            more, stepped = acc_early.step_ambient_warmup(max_elapsed_s=None)
+            self.assertFalse(more)
+            self.assertEqual(stepped, n)  # exited after exactly 1 periodic cycle!
+
+        # Compare frame 1..N outputs bit-for-bit across all 3 paths.
+        f1_splash_seen = False
+        for frame_i in range(n):
+            frame = None
+            while frame is None:
+                frame = sim.step_unit(max_elapsed_s=1.0)
+            r_ref = acc_ref.step_frame(frame.height_m)
+            r_skip = acc_skip.step_frame(frame.height_m)
+            r_early = acc_early.step_frame(frame.height_m)
+            if frame_i == 0:
+                self.assertEqual(r_ref.splash_max, 1.0)
+                f1_splash_seen = True
+            np.testing.assert_array_equal(r_skip.foam_rgb, r_ref.foam_rgb)
+            np.testing.assert_array_equal(r_early.foam_rgb, r_ref.foam_rgb)
+        self.assertTrue(f1_splash_seen)
+
+        # Verify FINALIZE warning is NOT emitted when splash > 0 even if crest == 0 and shore == 0!
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = BakeSession(replace(cfg, rays_per_cell_axis=1), Path(tmp) / "splash_only")
+            m = sess.run_all()
+            self.assertGreater(max(f["foam_splash_max"] for f in m["stats"]["frames"]), 0.0)
+            self.assertFalse(any("produced 0.0 across all frames" in w for w in sess.warnings))
+
+            # Verify FINALIZE warning IS emitted when all 3 RGB channels are 0.0.
+            cfg_zero = SimulationConfig(
+                resolution=16,
+                num_frames=2,
+                mode="periodic",
+                depth_m=2.0,
+                rays_per_cell_axis=1,
+                initial_spectrum=InitialSpectrumConfig(enabled=False),
+                rain=EmitterRainConfig(enabled=False),
+                foam=FoamConfig(enabled=True),
+            )
+            sess_z = BakeSession(cfg_zero, Path(tmp) / "all_zero")
+            sess_z.run_all()
+            self.assertTrue(any("produced 0.0 across all frames" in w for w in sess_z.warnings))
+
+    def test_zero_state_advection_blur_fast_path(self) -> None:
+        cfg = SimulationConfig(resolution=16, num_frames=2, foam=FoamConfig(enabled=True))
+        acc = FoamAccumulator(cfg)
+        zeros = np.zeros((16, 16), dtype=np.float32)
+        with (
+            mock.patch("hoy_water_caustics.foam.bilinear_sample_2d", side_effect=AssertionError("should skip")),
+            mock.patch("hoy_water_caustics.foam.gaussian_blur_2d", side_effect=AssertionError("should skip")),
+        ):
+            r = acc.step_frame(zeros)
+        self.assertEqual(r.crest_max, 0.0)
+        self.assertEqual(r.shore_max, 0.0)
+        self.assertEqual(r.splash_max, 0.0)
+
+
+class TestF5RelightSessionAndCli(unittest.TestCase):
+    def test_relight_identity_sun_change_no_foam_and_metadata(self) -> None:
+        cfg = SimulationConfig(
+            resolution=32,
+            num_frames=3,
+            fps=24.0,
+            mode="periodic",
+            loop=True,
+            warmup_frames=2,
+            rays_per_cell_axis=1,
+            dispersion=False,
+            initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=6, amplitude_m=0.04),
+            rain=EmitterRainConfig(enabled=True, rate_hz=8.0, amplitude_m=0.16),
+            foam=FoamConfig(enabled=True, steepness_threshold=0.08, curvature_threshold=1.5),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src = tdir / "day"
+            m_src = bake_sequence_to_dir(cfg, src)
+            src_gen = m_src["generation_id"]
+            self.assertTrue(m_src["files"]["foam_used"])
+            self.assertGreater(m_src["stepping"]["realized_rain_events"], 0)
+
+            # 1) Bit-exact identity relight with unchanged optics
+            ident = tdir / "ident"
+            m_ident = relight_sequence_from_dir(src, ident)
+            self.assertNotEqual(m_ident["generation_id"], src_gen)
+            self.assertEqual(m_ident["relight_source_generation_id"], src_gen)
+            self.assertEqual(m_ident["stepping"]["realized_rain_events"], m_src["stepping"]["realized_rain_events"])
+            self.assertEqual(m_ident["stats"]["loop_diagnostics"], m_src["stats"]["loop_diagnostics"])
+            self.assertEqual(m_ident["stats"]["foam_loop_diagnostics"], m_src["stats"]["foam_loop_diagnostics"])
+            for f in range(1, 4):
+                for kind in ("height", "normal", "caustics", "foam"):
+                    a, ma = read_exr(src / f"{kind}_{f:04d}.exr")
+                    b, mb = read_exr(ident / f"{kind}_{f:04d}.exr")
+                    np.testing.assert_array_equal(a, b)
+                    self.assertEqual(ma["hoy:generation_id"], src_gen)
+                    self.assertEqual(mb["hoy:generation_id"], m_ident["generation_id"])
+                self.assertEqual(
+                    m_ident["stats"]["frames"][f - 1]["foam_splash_max"],
+                    m_src["stats"]["frames"][f - 1]["foam_splash_max"],
+                )
+
+            # 2) CLI relight to golden hour without running solver/foam
+            golden = tdir / "golden"
+            rc, _out, _err = _run_cli([
+                "bake",
+                "--relight-from", str(src),
+                "--out", str(golden),
+                "--sun-elevation", "7.5",
+                "--sun-rotation", "98.0",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m_gold = json.loads((golden / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m_gold["relight_source_generation_id"], src_gen)
+            c_day, _ = read_exr(src / "caustics_0001.exr")
+            c_gold, _ = read_exr(golden / "caustics_0001.exr")
+            self.assertFalse(np.array_equal(c_day, c_gold))
+            h_day, _ = read_exr(src / "height_0001.exr")
+            h_gold, _ = read_exr(golden / "height_0001.exr")
+            np.testing.assert_array_equal(h_day, h_gold)
+
+            # 3) --no-foam strips foam EXRs and metadata (and allows depth override)
+            nofoam = tdir / "nofoam"
+            rc, _out, _err = _run_cli([
+                "bake",
+                "--relight-from", str(src),
+                "--out", str(nofoam),
+                "--no-foam",
+                "--depth", "2.0",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m_nf = json.loads((nofoam / "manifest.json").read_text(encoding="utf-8"))
+            self.assertFalse(m_nf["files"]["foam_used"])
+            self.assertNotIn("foam_loop_diagnostics", m_nf["stats"])
+            self.assertNotIn("foam_splash_max", m_nf["stats"]["frames"][0])
+            self.assertFalse((nofoam / "foam_0001.exr").exists())
+
+            # Refusing depth override while keeping depth-dependent foam
+            with self.assertRaises(ConfigValidationError):
+                relight_sequence_from_dir(src, tdir / "bad_depth", overrides={"depth_m": 2.0})
+
+            # Refusing --foam on a no-foam source
+            with self.assertRaises(ConfigValidationError):
+                relight_sequence_from_dir(nofoam, tdir / "bad_add_foam", include_foam=True)
+
+            # 4) Clobber refusal + nested dir refusal + allowed in-place relight
+            with self.assertRaises(OutputDirectoryUnsafeError):
+                relight_sequence_from_dir(src, src, overwrite=True)
+            with self.assertRaises(OutputDirectoryUnsafeError):
+                relight_sequence_from_dir(src, src, allow_in_place=True)
+            with self.assertRaises(OutputDirectoryUnsafeError):
+                relight_sequence_from_dir(src, src / "nested_out")
+            with self.assertRaises(OutputDirectoryUnsafeError):
+                relight_sequence_from_dir(src, tdir)
+
+            # In-place relight succeeds when BOTH flags are passed
+            ip_copy = tdir / "inplace"
+            relight_sequence_from_dir(src, ip_copy)
+            rc, _out, _err = _run_cli([
+                "bake",
+                "--relight-from", str(ip_copy),
+                "--out", str(ip_copy),
+                "--allow-in-place-relight",
+                "--overwrite",
+                "--sun-elevation", "30.0",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            m_ip = json.loads((ip_copy / "manifest.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(m_ip["generation_id"], src_gen)
+
+            # 5) Wave/domain/preset/config override refusals (CLI exit 2 & API)
+            for bad_flags in (
+                ["--resolution", "64"],
+                ["--preset", "calm_pool"],
+                ["--wave-speed", "2.0"],
+                ["--seed", "99"],
+                ["--no-wake"],
+            ):
+                rc, _out, _err = _run_cli([
+                    "bake", "--relight-from", str(src), "--out", str(tdir / "bad_flag"),
+                    *bad_flags, "--quiet",
+                ])
+                self.assertEqual(rc, 2, f"Expected exit 2 for {bad_flags}")
+            with self.assertRaises(ConfigValidationError):
+                relight_sequence_from_dir(src, tdir / "bad_kw", overrides={"resolution": 64})
+
+    def test_bathymetry_hash_float16_warning_narrowing_and_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            bathy_p = tdir / "bathy.exr"
+            write_exr(bathy_p, np.full((16, 16), 1.2, dtype=np.float32))
+            bathy_other = tdir / "bathy_other.exr"
+            write_exr(bathy_other, np.full((16, 16), 0.9, dtype=np.float32))
+
+            cfg_b = SimulationConfig(
+                resolution=16, num_frames=2, warmup_frames=0, rays_per_cell_axis=1,
+                initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+                rain=EmitterRainConfig(enabled=False),
+            )
+            src_b = tdir / "src_b"
+            m_b = bake_sequence_to_dir(cfg_b, src_b, bathymetry_path=bathy_p)
+            self.assertIn("bathymetry_sha256", m_b["files"])
+
+            # Missing --bathymetry refused
+            with self.assertRaises(ConfigValidationError):
+                relight_sequence_from_dir(src_b, tdir / "miss_b")
+            # Wrong bathymetry hash refused
+            with self.assertRaises(ConfigValidationError):
+                relight_sequence_from_dir(src_b, tdir / "wrong_b", bathymetry_path=bathy_other)
+            # Matching bathymetry succeeds
+            m_rb = relight_sequence_from_dir(src_b, tdir / "ok_b", bathymetry_path=bathy_p)
+            self.assertEqual(m_rb["files"]["bathymetry_sha256"], m_b["files"]["bathymetry_sha256"])
+            # Depth override refused on bathymetry
+            with self.assertRaises(ConfigValidationError):
+                relight_sequence_from_dir(src_b, tdir / "bad_db", bathymetry_path=bathy_p, overrides={"depth_m": 2.0})
+
+            # Legacy v0.1.0 bathymetry manifest without bathymetry_sha256 warns and succeeds
+            legacy_b = tdir / "legacy_b"
+            shutil.copytree(src_b, legacy_b)
+            lm = json.loads((legacy_b / "manifest.json").read_text(encoding="utf-8"))
+            lm["files"].pop("bathymetry_sha256")
+            (legacy_b / "manifest.json").write_text(json.dumps(lm), encoding="utf-8")
+            leg_warns: list[str] = []
+            relight_sequence_from_dir(legacy_b, tdir / "legacy_out", bathymetry_path=bathy_p, warnings_out=leg_warns)
+            self.assertTrue(any("no bathymetry_sha256" in w for w in leg_warns))
+
+            # Float32 -> float16 lossy narrowing refused
+            with self.assertRaises(ConfigValidationError):
+                relight_sequence_from_dir(src_b, tdir / "narrow", bathymetry_path=bathy_p, overrides={"bit_depth": "float16"})
+
+            # Float16 source warns cleanly
+            src_16 = tdir / "src_16"
+            bake_sequence_to_dir(replace(cfg_b, bit_depth="float16"), src_16)
+            w16: list[str] = []
+            relight_sequence_from_dir(src_16, tdir / "out_16", warnings_out=w16)
+            self.assertTrue(any("float16" in w for w in w16))
+
+            # Concurrent source generation mismatch detection on per-frame read
+            src_tamper = tdir / "src_tamper"
+            relight_sequence_from_dir(src_16, src_tamper)
+            sess = RelightSession(src_tamper, tdir / "tamper_out")
+            tampered = False
+            with self.assertRaises(OutputDirectoryUnsafeError):
+                while sess.step_unit():
+                    if not tampered and sess.state == "READ":
+                        h, _ = read_exr(src_tamper / "height_0001.exr")
+                        write_exr(
+                            src_tamper / "height_0001.exr",
+                            h,
+                            bit_depth="float16",
+                            extra_attribs={"hoy:generation_id": "0" * 32, "hoy:channel_kind": "height", "hoy:frame": 1},
+                        )
+                        tampered = True
+
+            # FINALIZE is cancellable; out_dir is not created
+            cancel_out = tdir / "cancel_out"
+            sess_c = RelightSession(src_16, cancel_out)
+            while sess_c.step_unit():
+                if sess_c.state == "FINALIZE":
+                    sess_c.request_cancel()
+            self.assertEqual(sess_c.state, "CANCELLED")
+            self.assertFalse(cancel_out.exists())
+
+            # COMMIT is non-cancellable
+            commit_out = tdir / "commit_out"
+            sess_cm = RelightSession(src_16, commit_out)
+            while sess_cm.step_unit():
+                if sess_cm.state == "COMMIT":
+                    sess_cm.request_cancel()
+            self.assertEqual(sess_cm.state, "COMPLETE")
+            self.assertTrue((commit_out / "manifest.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

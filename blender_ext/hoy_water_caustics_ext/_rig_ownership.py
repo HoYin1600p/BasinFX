@@ -11,6 +11,7 @@ from . import _light_linking as ll_mod
 
 # Water object IDProps
 KEY_WATER_RIG_ID = "hoy_water_rig_id"
+KEY_WATER_OWNER_OBJ = "hoy_water_owner_obj"
 KEY_WATER_ORIG_MAT = "hoy_water_orig_water_mat"
 KEY_WATER_MANAGED_MAT = "hoy_water_managed_water_mat"
 KEY_WATER_SLOT_IDX = "hoy_water_slot_idx"
@@ -45,6 +46,15 @@ KEY_GOBO_OWNER_OBJ = ll_mod.KEY_GOBO_OWNER_OBJ
 KEY_GOBO_FLOOR_OBJ = ll_mod.KEY_GOBO_FLOOR_OBJ
 KEY_GOBO_SUN_OBJ = ll_mod.KEY_GOBO_SUN_OBJ
 KEY_GOBO_MANAGED_DATA = "hoy_water_gobo_managed_data"
+
+# Receiver slot isolation & material splice ownership IDProps
+KEY_RECV_RIG_ID = "hoy_water_recv_rig_id"
+KEY_RECV_OWNER_OBJ = "hoy_water_recv_owner_obj"
+KEY_RECV_SLOT_COUNT = "hoy_water_recv_slot_count"
+KEY_MAT_MANAGED = "hoy_water_managed_mat"
+KEY_MAT_ISOLATED_COPY = "hoy_water_caustic_isolated_copy"
+KEY_MAT_SPLICE_RIG_ID = "hoy_water_caustic_splice_rig_id"
+KEY_MAT_SPLICE_OWNER = "hoy_water_caustic_splice_owner"
 
 _FLOOR_LL_KEYS = (
     KEY_FLOOR_SUN_OBJ,
@@ -188,6 +198,15 @@ def check_floor_owner_conflict(floor_obj, water_obj) -> None:
         raise ValueError(
             f"Floor '{floor_obj.name}' is already bound to active water rig '{floor_owner.name}'."
         )
+    # Also check isolated receiver slot ownership on floor_obj.
+    rec_cnt = int(_get_prop(floor_obj, KEY_RECV_SLOT_COUNT, 0) or 0)
+    for ri in range(rec_cnt):
+        p = f"hoy_water_recv_s{ri}_"
+        r_owner = _get_prop(floor_obj, f"{p}owner_obj")
+        if r_owner is not None and r_owner is not water_obj and is_obj_live(r_owner):
+            raise ValueError(
+                f"Floor '{floor_obj.name}' has a caustic receiver slot owned by active water rig '{r_owner.name}'."
+            )
     for obj in bpy.data.objects:
         if not _get_prop(obj, KEY_GOBO_RIG_ID):
             continue
@@ -198,6 +217,159 @@ def check_floor_owner_conflict(floor_obj, water_obj) -> None:
             raise ValueError(
                 f"Floor '{floor_obj.name}' is already targeted by active gobo rig '{gobo_owner.name}'."
             )
+
+
+def check_material_splice_conflict(mat, water_obj, *, rig_id: str | None = None) -> None:
+    """Raise ValueError if mat is already spliced in-place by another live water rig."""
+    if mat is None:
+        return
+    mat_rig_id = _get_prop(mat, KEY_MAT_SPLICE_RIG_ID)
+    mat_owner = _get_prop(mat, KEY_MAT_SPLICE_OWNER)
+    if not mat_rig_id:
+        return
+    if mat_owner is water_obj:
+        return
+    if mat_owner is None and rig_id is not None and str(mat_rig_id) == str(rig_id):
+        return
+    if is_obj_live(mat_owner):
+        raise ValueError(
+            f"Material '{mat.name}' is already caustic-spliced by active water rig '{mat_owner.name}'."
+        )
+
+
+def _remove_ng_if_unused(ng) -> None:
+    if ng is None:
+        return
+    try:
+        if (
+            bool(ng.get("hoy_water_managed_ng"))
+            and ng.get("hoy_water_group_kind") == "caustic_splice"
+            and ng.users == 0
+        ):
+            bpy.data.node_groups.remove(ng)
+    except ReferenceError:
+        pass
+
+
+def restore_receiver_slots(
+    obj,
+    *,
+    rig_id: str | None = None,
+    owner_obj=None,
+    require_dead_owner: bool = False,
+) -> tuple[int, list, list[str]]:
+    """Restore isolated _HoYCaustic_ OBJECT slots matching rig_id/owner_obj safely.
+
+    Clears ID-pointer backups BEFORE callers check copied_mat.users == 0.
+    Returns (restored_count, freed_copied_mats, warnings).
+    """
+    warnings: list[str] = []
+    freed_mats: list = []
+    if obj is None:
+        return 0, freed_mats, warnings
+    rec_cnt = int(_get_prop(obj, KEY_RECV_SLOT_COUNT, 0) or 0)
+    if rec_cnt <= 0:
+        if rig_id is None and owner_obj is None and require_dead_owner:
+            if not is_obj_live(_get_prop(obj, KEY_RECV_OWNER_OBJ)):
+                _del_keys(obj, (KEY_RECV_RIG_ID, KEY_RECV_OWNER_OBJ, KEY_RECV_SLOT_COUNT))
+        return 0, freed_mats, warnings
+
+    restored_count = 0
+    kept_entries: list[dict] = []
+    for ri in range(rec_cnt):
+        p = f"hoy_water_recv_s{ri}_"
+        e_rig = _get_prop(obj, f"{p}rig_id")
+        e_owner = _get_prop(obj, f"{p}owner_obj")
+        e_idx = int(_get_prop(obj, f"{p}idx", -1))
+        e_link = str(_get_prop(obj, f"{p}link", "DATA"))
+        e_was_empty = bool(_get_prop(obj, f"{p}was_empty", False))
+        e_orig = _get_prop(obj, f"{p}orig_mat")
+        e_copied = _get_prop(obj, f"{p}copied_mat")
+
+        should_restore = False
+        if require_dead_owner:
+            should_restore = not is_obj_live(e_owner)
+        else:
+            id_match = (rig_id is None or str(e_rig or "") == str(rig_id))
+            owner_match = (owner_obj is None or e_owner is owner_obj)
+            should_restore = id_match and owner_match
+
+        if not should_restore:
+            kept_entries.append({
+                "rig_id": e_rig,
+                "owner_obj": e_owner,
+                "idx": e_idx,
+                "link": e_link,
+                "was_empty": e_was_empty,
+                "orig_mat": e_orig,
+                "copied_mat": e_copied,
+            })
+            continue
+
+        if getattr(obj, "type", None) == "MESH" and e_copied is not None:
+            if 0 <= e_idx < len(obj.material_slots):
+                slot = obj.material_slots[e_idx]
+                if slot.material is e_copied:
+                    if e_was_empty:
+                        slot.material = None
+                        slot.link = e_link
+                    elif e_link == "OBJECT":
+                        slot.link = "OBJECT"
+                        slot.material = e_orig
+                    else:
+                        slot.material = None
+                        slot.link = "DATA"
+                        if getattr(obj.data, "users", 1) == 1:
+                            slot.material = e_orig
+                        else:
+                            data_mat = obj.data.materials[e_idx] if e_idx < len(obj.data.materials) else None
+                            if data_mat is not e_orig:
+                                slot.link = "OBJECT"
+                                slot.material = e_orig
+                    restored_count += 1
+                else:
+                    warnings.append(
+                        f"Preserved manual material edit on receiver '{obj.name}' slot {e_idx}."
+                    )
+            else:
+                warnings.append(
+                    f"Skipped restoring missing material slot {e_idx} on receiver '{obj.name}'."
+                )
+        if e_copied is not None:
+            freed_mats.append(e_copied)
+
+    # Clear ALL existing slot keys BEFORE re-writing kept entries so ID-pointers drop cleanly.
+    for ri in range(rec_cnt):
+        p = f"hoy_water_recv_s{ri}_"
+        _del_keys(
+            obj,
+            (
+                f"{p}idx",
+                f"{p}link",
+                f"{p}was_empty",
+                f"{p}orig_mat",
+                f"{p}copied_mat",
+                f"{p}rig_id",
+                f"{p}owner_obj",
+            ),
+        )
+    if kept_entries:
+        for ni, ent in enumerate(kept_entries):
+            p = f"hoy_water_recv_s{ni}_"
+            obj[f"{p}idx"] = int(ent["idx"])
+            obj[f"{p}link"] = str(ent["link"])
+            obj[f"{p}was_empty"] = bool(ent["was_empty"])
+            obj[f"{p}orig_mat"] = ent["orig_mat"]
+            obj[f"{p}copied_mat"] = ent["copied_mat"]
+            obj[f"{p}rig_id"] = str(ent["rig_id"]) if ent["rig_id"] is not None else ""
+            obj[f"{p}owner_obj"] = ent["owner_obj"]
+        obj[KEY_RECV_SLOT_COUNT] = len(kept_entries)
+        obj[KEY_RECV_RIG_ID] = str(kept_entries[0]["rig_id"] or "")
+        obj[KEY_RECV_OWNER_OBJ] = kept_entries[0]["owner_obj"]
+    else:
+        _del_keys(obj, (KEY_RECV_RIG_ID, KEY_RECV_OWNER_OBJ, KEY_RECV_SLOT_COUNT))
+
+    return restored_count, freed_mats, warnings
 
 
 def _remove_obj_and_light(gobo_obj) -> None:
@@ -296,6 +468,24 @@ def resolve_water_rig_id(water_obj) -> tuple[str, bool]:
         if obj is not water_obj and is_obj_live(obj) and _get_prop(obj, KEY_WATER_RIG_ID) == existing_id:
             found_any = True
             other_live_owner = True
+        rec_cnt = int(_get_prop(obj, KEY_RECV_SLOT_COUNT, 0) or 0)
+        for ri in range(rec_cnt):
+            if str(_get_prop(obj, f"hoy_water_recv_s{ri}_rig_id", "")) == existing_id:
+                found_any = True
+                r_owner = _get_prop(obj, f"hoy_water_recv_s{ri}_owner_obj")
+                if r_owner is water_obj:
+                    matches_self = True
+                elif is_obj_live(r_owner):
+                    other_live_owner = True
+
+    for mat in bpy.data.materials:
+        if str(_get_prop(mat, KEY_MAT_SPLICE_RIG_ID, "")) == existing_id:
+            found_any = True
+            m_owner = _get_prop(mat, KEY_MAT_SPLICE_OWNER)
+            if m_owner is water_obj:
+                matches_self = True
+            elif is_obj_live(m_owner):
+                other_live_owner = True
 
     for img in bpy.data.images:
         if img.get("hoy_water_managed_seq") and str(img.get("hoy_water_rig_id", "")) == existing_id:
@@ -765,6 +955,29 @@ def has_orphaned_rigs() -> bool:
                 return True
             if ll_mod.find_unbacked_sun_floors(obj):
                 return True
+        # Cheap IDProp-only check for orphaned receiver slot backups.
+        rec_cnt = int(_get_prop(obj, KEY_RECV_SLOT_COUNT, 0) or 0)
+        if rec_cnt > 0:
+            for ri in range(rec_cnt):
+                if not is_obj_live(_get_prop(obj, f"hoy_water_recv_s{ri}_owner_obj")):
+                    return True
+        elif KEY_RECV_RIG_ID in obj:
+            if not is_obj_live(_get_prop(obj, KEY_RECV_OWNER_OBJ)):
+                return True
+    for mat in bpy.data.materials:
+        if _get_prop(mat, KEY_MAT_SPLICE_RIG_ID):
+            if not is_obj_live(_get_prop(mat, KEY_MAT_SPLICE_OWNER)):
+                return True
+        if bool(_get_prop(mat, KEY_MAT_ISOLATED_COPY)) and bool(_get_prop(mat, KEY_MAT_MANAGED)):
+            if getattr(mat, "users", 1) == 0:
+                return True
+    for ng in bpy.data.node_groups:
+        if (
+            bool(_get_prop(ng, "hoy_water_managed_ng"))
+            and _get_prop(ng, "hoy_water_group_kind") == "caustic_splice"
+            and getattr(ng, "users", 1) == 0
+        ):
+            return True
     from . import fountain_rigs
 
     if fountain_rigs.has_orphaned_splash_objects():
@@ -780,6 +993,7 @@ def reconcile_orphaned_rigs(scene=None, *, _restored_floors: set | None = None) 
         "floors_restored": 0,
         "gobos_removed": 0,
         "suns_reconciled": 0,
+        "materials_unspliced": 0,
         "warnings": [],
     }
 
@@ -885,10 +1099,42 @@ def reconcile_orphaned_rigs(scene=None, *, _restored_floors: set | None = None) 
                 if ref is not None and not is_obj_live(ref):
                     _del_keys(obj, (key,))
 
-    # 5. Purge any orphaned 0-user managed materials left behind by deleted owners.
+    # 4.5 Restore orphaned receiver slot backups BEFORE checking material user counts.
+    freed_recv_mats: list = []
+    for obj in list(bpy.data.objects):
+        if KEY_RECV_SLOT_COUNT in obj or KEY_RECV_RIG_ID in obj:
+            _cnt, fm, warns = restore_receiver_slots(obj, require_dead_owner=True)
+            freed_recv_mats.extend(fm)
+            stats["warnings"].extend(warns)
+
+    # 4.6 Unsplice orphaned caustic-spliced materials (owner dead/missing).
+    from . import _caustic_splice as cs_mod
+
+    for mat in list(bpy.data.materials):
+        s_rig = _get_prop(mat, KEY_MAT_SPLICE_RIG_ID)
+        if not s_rig:
+            continue
+        s_owner = _get_prop(mat, KEY_MAT_SPLICE_OWNER)
+        if not is_obj_live(s_owner):
+            unspliced, u_warns = cs_mod.unsplice_caustics_from_material(
+                mat, rig_id=str(s_rig), owner_obj=None, check_owner=False
+            )
+            stats["warnings"].extend(u_warns)
+            if unspliced:
+                stats["materials_unspliced"] += 1
+
+    # 5. Purge any orphaned 0-user managed materials & splice node groups left behind by deleted owners.
+    for mat in list(freed_recv_mats):
+        try:
+            if bool(mat.get(KEY_MAT_MANAGED)) and mat.users == 0:
+                bpy.data.materials.remove(mat)
+        except ReferenceError:
+            pass
     for mat in list(bpy.data.materials):
         if mat.get("hoy_water_managed_mat") and mat.users == 0:
             bpy.data.materials.remove(mat)
+    for ng in list(bpy.data.node_groups):
+        _remove_ng_if_unused(ng)
 
     from . import fountain_rigs
 
@@ -911,6 +1157,7 @@ def detach_rig(
         "waters_restored": 0,
         "gobos_removed": 0,
         "suns_reconciled": 0,
+        "materials_unspliced": 0,
         "warnings": [],
     }
 
@@ -1024,6 +1271,31 @@ def detach_rig(
             stats["suns_reconciled"] += 1
             stats["warnings"].extend(warns)
 
+        # Restore isolated receiver slots & unsplice materials corroborated by rig_id + owner_obj.
+        freed_recv_mats: list = []
+        if rig_id:
+            for obj in list(bpy.data.objects):
+                if KEY_RECV_SLOT_COUNT in obj or KEY_RECV_RIG_ID in obj:
+                    _cnt, fm, warns = restore_receiver_slots(
+                        obj, rig_id=str(rig_id), owner_obj=water_obj
+                    )
+                    freed_recv_mats.extend(fm)
+                    stats["warnings"].extend(warns)
+
+            from . import _caustic_splice as cs_mod
+
+            for mat in list(bpy.data.materials):
+                if (
+                    str(_get_prop(mat, KEY_MAT_SPLICE_RIG_ID, "")) == str(rig_id)
+                    and _get_prop(mat, KEY_MAT_SPLICE_OWNER) is water_obj
+                ):
+                    unspliced, u_warns = cs_mod.unsplice_caustics_from_material(
+                        mat, rig_id=str(rig_id), owner_obj=water_obj, check_owner=True
+                    )
+                    stats["warnings"].extend(u_warns)
+                    if unspliced:
+                        stats["materials_unspliced"] += 1
+
         from . import fountain_rigs
 
         fountain_rigs.remove_impact_contact_rig(water_obj)
@@ -1031,6 +1303,16 @@ def detach_rig(
         if restored_w:
             stats["waters_restored"] += 1
         stats["warnings"].extend(warns_w)
+
+        for mat in freed_recv_mats:
+            try:
+                if bool(mat.get(KEY_MAT_MANAGED)) and mat.users == 0:
+                    bpy.data.materials.remove(mat)
+            except ReferenceError:
+                pass
+        for ng in list(bpy.data.node_groups):
+            _remove_ng_if_unused(ng)
+
         keys_to_del = tuple(
             k
             for k in _WATER_KEYS
@@ -1070,6 +1352,7 @@ def detach_rig(
         rec = reconcile_orphaned_rigs(scene=scene, _restored_floors=restored_floors)
         stats["gobos_removed"] += rec["gobos_removed"]
         stats["suns_reconciled"] += rec["suns_reconciled"]
+        stats["materials_unspliced"] += rec.get("materials_unspliced", 0)
         stats["warnings"].extend(rec["warnings"])
 
     stats["floors_restored"] = len(restored_floors)

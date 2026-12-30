@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .config import (
+    CAUSTICS_PEAK_WARN_THRESHOLD,
     MAX_FRAMES,
     OutputDirectoryUnsafeError,
     ResourceEstimate,
@@ -32,9 +34,77 @@ SURFACE_HEIGHT_FILENAME: str = "surface_height.exr"
 
 _UTF8_BOM_BYTES: bytes = b"\xef\xbb\xbf"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def compute_file_sha256(path: str | Path) -> str:
+    """Return lowercase hex SHA-256 digest of a regular file."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def reconstruct_loop_diagnostics(raw: Mapping[str, Any] | None, loop_enabled: bool) -> Any:
+    """Rebuild a real LoopDiagnostics dataclass instance from a manifest dict."""
+    from .solver import LoopDiagnostics
+
+    if raw is None:
+        return LoopDiagnostics(
+            enabled=bool(loop_enabled),
+            forced_state_rel_diff=None,
+            forced_state_abs_rms=None,
+            forced_converged=True,
+            warning=None,
+            total_midpoint_rms_ratio=None,
+            seam_step_ratio=None,
+        )
+    if not isinstance(raw, Mapping):
+        raise OutputDirectoryUnsafeError(
+            f"Manifest stats.loop_diagnostics must be an object, got {type(raw).__name__}"
+        )
+    enabled = raw.get("enabled", loop_enabled)
+    forced_converged = raw.get("forced_converged", True)
+    if not isinstance(enabled, bool):
+        raise OutputDirectoryUnsafeError(
+            f"loop_diagnostics.enabled must be bool, got {enabled!r}"
+        )
+    if not isinstance(forced_converged, bool):
+        raise OutputDirectoryUnsafeError(
+            f"loop_diagnostics.forced_converged must be bool, got {forced_converged!r}"
+        )
+    warning_val = raw.get("warning")
+    if warning_val is not None and not isinstance(warning_val, str):
+        raise OutputDirectoryUnsafeError(
+            f"loop_diagnostics.warning must be str or null, got {type(warning_val).__name__}"
+        )
+
+    def _opt_f(key: str) -> float | None:
+        val = raw.get(key)
+        if val is None:
+            return None
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise OutputDirectoryUnsafeError(
+                f"loop_diagnostics.{key} must be finite number or null, got {val!r}"
+            )
+        return float(val)
+
+    return LoopDiagnostics(
+        enabled=enabled,
+        forced_state_rel_diff=_opt_f("forced_state_rel_diff"),
+        forced_state_abs_rms=_opt_f("forced_state_abs_rms"),
+        forced_converged=forced_converged,
+        warning=warning_val,
+        total_midpoint_rms_ratio=_opt_f("total_midpoint_rms_ratio"),
+        seam_step_ratio=_opt_f("seam_step_ratio"),
+    )
 
 
 def _reject_constant(token: str) -> Any:
@@ -350,6 +420,20 @@ def read_and_validate_manifest_file(manifest_path: Path) -> dict[str, Any]:
             f"Manifest with foam_used=true must set foam_pattern={FOAM_PATTERN!r}"
         )
 
+    if "bathymetry_sha256" in files and files["bathymetry_sha256"] is not None:
+        b_sha = files["bathymetry_sha256"]
+        if not isinstance(b_sha, str) or not _HEX64_RE.fullmatch(b_sha):
+            raise OutputDirectoryUnsafeError(
+                f"Manifest files.bathymetry_sha256 must be 64 lowercase hex chars or null, got {b_sha!r}"
+            )
+
+    if "relight_source_generation_id" in data and data["relight_source_generation_id"] is not None:
+        r_gen = data["relight_source_generation_id"]
+        if not isinstance(r_gen, str) or not _HEX32_RE.fullmatch(r_gen):
+            raise OutputDirectoryUnsafeError(
+                f"Manifest relight_source_generation_id must be 32 lowercase hex chars, got {r_gen!r}"
+            )
+
     derive_canonical_sequence_files(
         f_start,
         f_num,
@@ -421,8 +505,8 @@ def _serialize_loop_diagnostics(loop_diag: Any, loop_enabled: bool) -> dict[str,
     }
 
 
-def _serialize_channel_diag(ch: Any) -> dict[str, Any]:
-    return {
+def _serialize_channel_diag(ch: Any, *, include_soft_knee: bool = False) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "ior": _clean_float(ch.ior, "channel.ior"),
         "raw_mean_irradiance": _clean_float(ch.raw_mean_irradiance, "channel.raw_mean_irradiance"),
         "normalization_gain": _clean_float(ch.normalization_gain, "channel.normalization_gain"),
@@ -440,6 +524,12 @@ def _serialize_channel_diag(ch: Any) -> dict[str, Any]:
             ch.bathymetry_max_residual_m, "channel.bathymetry_max_residual_m"
         ),
     }
+    lift = float(getattr(ch, "soft_knee_lift_alpha", 0.0))
+    res = float(getattr(ch, "soft_knee_residual_energy", 0.0))
+    if include_soft_knee or lift != 0.0 or res != 0.0:
+        out["soft_knee_lift_alpha"] = _clean_float(lift, "channel.soft_knee_lift_alpha")
+        out["soft_knee_residual_energy"] = _clean_float(res, "channel.soft_knee_residual_energy")
+    return out
 
 
 def build_frame_stats_entry(
@@ -447,9 +537,16 @@ def build_frame_stats_entry(
     height_rms_m: float,
     optics: Any,
     foam_stats: Mapping[str, float] | None = None,
+    *,
+    include_soft_knee: bool = False,
 ) -> dict[str, Any]:
     """Build a single frame stats dictionary matching §1.6 schema."""
-    channels = [_serialize_channel_diag(ch) for ch in optics.channels]
+    show_sk = bool(include_soft_knee) or any(
+        float(getattr(ch, "soft_knee_lift_alpha", 0.0)) != 0.0
+        or float(getattr(ch, "soft_knee_residual_energy", 0.0)) != 0.0
+        for ch in optics.channels
+    )
+    channels = [_serialize_channel_diag(ch, include_soft_knee=show_sk) for ch in optics.channels]
     if len(channels) != 3:
         raise StrictJsonError(f"Expected 3 channel diagnostics, got {len(channels)}")
     entry: dict[str, Any] = {
@@ -485,6 +582,15 @@ def build_frame_stats_entry(
         ),
         "channels": channels,
     }
+    if show_sk:
+        entry["soft_knee_lift_alpha"] = _clean_float(
+            float(getattr(optics, "soft_knee_lift_alpha", 0.0)),
+            "frame.soft_knee_lift_alpha",
+        )
+        entry["soft_knee_residual_energy"] = _clean_float(
+            float(getattr(optics, "soft_knee_residual_energy", 0.0)),
+            "frame.soft_knee_residual_energy",
+        )
     if foam_stats is not None:
         entry["foam_crest_max"] = _clean_float(foam_stats["crest_max"], "frame.foam_crest_max")
         entry["foam_shore_max"] = _clean_float(foam_stats["shore_max"], "frame.foam_shore_max")
@@ -505,11 +611,13 @@ def build_manifest(
     bathymetry_used: bool,
     bathymetry_min_depth_m: float | None,
     bathymetry_max_depth_m: float | None,
+    bathymetry_sha256: str | None = None,
     surface_height_used: bool = False,
     surface_height_min_m: float | None = None,
     surface_height_max_m: float | None = None,
     foam_used: bool = False,
     foam_loop_diagnostics: Mapping[str, Any] | None = None,
+    relight_source_generation_id: str | None = None,
     height_min_m: float,
     height_max_m: float,
     fully_wet: bool,
@@ -520,6 +628,14 @@ def build_manifest(
     """Assemble a complete schema_version '1.0' manifest dictionary."""
     if not _HEX32_RE.fullmatch(generation_id):
         raise StrictJsonError(f"generation_id must be 32 lowercase hex chars, got {generation_id!r}")
+    if relight_source_generation_id is not None and not _HEX32_RE.fullmatch(relight_source_generation_id):
+        raise StrictJsonError(
+            f"relight_source_generation_id must be 32 lowercase hex chars, got {relight_source_generation_id!r}"
+        )
+    if bathymetry_sha256 is not None and not _HEX64_RE.fullmatch(bathymetry_sha256):
+        raise StrictJsonError(
+            f"bathymetry_sha256 must be 64 lowercase hex chars, got {bathymetry_sha256!r}"
+        )
     if len(frame_stats) != config.num_frames:
         raise StrictJsonError(
             f"stats.frames length {len(frame_stats)} != num_frames {config.num_frames}"
@@ -563,8 +679,11 @@ def build_manifest(
         "generator": GENERATOR_NAME,
         "generator_version": str(generator_version),
         "generation_id": generation_id,
-        "config": config_to_dict(config),
-        "stepping": {
+    }
+    if relight_source_generation_id is not None:
+        manifest["relight_source_generation_id"] = relight_source_generation_id
+    manifest["config"] = config_to_dict(config)
+    manifest["stepping"] = {
             "dx_m": _clean_float(stepping.dx_m, "stepping.dx_m"),
             "dt_frame_s": _clean_float(stepping.dt_frame_s, "stepping.dt_frame_s"),
             "effective_substeps": int(stepping.effective_substeps),
@@ -574,15 +693,15 @@ def build_manifest(
             "warmup_substeps": int(stepping.warmup_substeps),
             "resolved_max_wavenumber": int(resolved_max_k),
             "realized_rain_events": int(realized_rain_events),
-        },
-        "resources": {
+    }
+    manifest["resources"] = {
             "estimated_ram_bytes": int(resources.estimated_ram_bytes),
             "raw_pixel_bytes": int(resources.raw_pixel_bytes),
             "estimated_disk_bytes": int(resources.estimated_disk_bytes),
             "bake_elapsed_s": _clean_float(bake_elapsed_s, "resources.bake_elapsed_s"),
-        },
-        "conventions": conventions,
-        "files": {
+    }
+    manifest["conventions"] = conventions
+    files_block: dict[str, Any] = {
             "start_frame": int(config.start_frame),
             "end_frame": int(config.start_frame + config.num_frames - 1),
             "num_frames": int(config.num_frames),
@@ -606,8 +725,10 @@ def build_manifest(
             ),
             "foam_used": bool(foam_used),
             "foam_pattern": FOAM_PATTERN if foam_used else None,
-        },
     }
+    if bathymetry_used and bathymetry_sha256 is not None:
+        files_block["bathymetry_sha256"] = bathymetry_sha256
+    manifest["files"] = files_block
     stats_block: dict[str, Any] = {
         "height_min_m": _clean_float(height_min_m, "stats.height_min_m"),
         "height_max_m": _clean_float(height_max_m, "stats.height_max_m"),
@@ -647,6 +768,15 @@ def build_manifest(
                 else str(foam_loop_diagnostics["warning"])
             ),
         }
+
+    peak_max = max(c_maxes)
+    if peak_max > CAUSTICS_PEAK_WARN_THRESHOLD:
+        stats_block["peak_warning"] = (
+            f"High caustic HDR peak detected (caustics_peak_max={peak_max:.2f}x > "
+            f"{CAUSTICS_PEAK_WARN_THRESHOLD:.1f}x, typical of low grazing sun); "
+            "consider --caustics-max-peak 12.0, --grazing-blur-scale, or Cycles "
+            "Caustic Camera Max Peak (e.g. 8.0) to avoid sparkle aliasing."
+        )
 
     manifest["stats"] = stats_block
     return manifest

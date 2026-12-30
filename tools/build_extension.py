@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 from pathlib import Path
 from typing import Sequence
@@ -34,9 +36,81 @@ def _resolve_default_blender_exe() -> Path:
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_PYPROJECT_PATH = _REPO_ROOT / "pyproject.toml"
 _EXT_SRC_DIR = _REPO_ROOT / "blender_ext" / "hoy_water_caustics_ext"
 _CORE_SRC_DIR = _REPO_ROOT / "hoy_water_caustics"
 _LICENSE_PATH = _REPO_ROOT / "LICENSE"
+
+
+def _read_init_version_text(source: str, *, label: str) -> str:
+    """Extract string literal __version__ via stdlib ast (no package import)."""
+    tree = ast.parse(source, filename=label)
+    matches: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets):
+                if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
+                    raise RuntimeError(f"{label}: __version__ must be a string literal.")
+                matches.append(node.value.value)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "__version__":
+                if node.value is None or not (
+                    isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+                ):
+                    raise RuntimeError(f"{label}: __version__ must be a string literal.")
+                matches.append(node.value.value)
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"{label}: expected exactly 1 top-level __version__ string literal, found {len(matches)}."
+        )
+    ver = matches[0].strip()
+    if not ver:
+        raise RuntimeError(f"{label}: __version__ must be non-empty.")
+    return ver
+
+
+def _read_toml_version_bytes(raw: bytes, *, section: str | None, label: str) -> str:
+    """Read version string from TOML bytes using stdlib tomllib."""
+    data = tomllib.loads(raw.decode("utf-8"))
+    if section is not None:
+        container = data.get(section)
+        if not isinstance(container, dict):
+            raise RuntimeError(f"{label}: missing [{section}] table.")
+        ver = container.get("version")
+    else:
+        ver = data.get("version")
+    if not isinstance(ver, str) or not ver.strip():
+        raise RuntimeError(f"{label}: missing or empty version string.")
+    return ver.strip()
+
+
+def verify_source_version_parity(
+    *,
+    pyproject_path: Path = _PYPROJECT_PATH,
+    manifest_path: Path | None = None,
+    core_init_path: Path | None = None,
+) -> str:
+    """Verify pyproject.toml, blender_manifest.toml, and hoy_water_caustics/__init__.py agree."""
+    eff_manifest = manifest_path if manifest_path is not None else (_EXT_SRC_DIR / "blender_manifest.toml")
+    eff_init = core_init_path if core_init_path is not None else (_CORE_SRC_DIR / "__init__.py")
+
+    pyproject_ver = _read_toml_version_bytes(
+        pyproject_path.read_bytes(), section="project", label=str(pyproject_path)
+    )
+    manifest_ver = _read_toml_version_bytes(
+        eff_manifest.read_bytes(), section=None, label=str(eff_manifest)
+    )
+    init_ver = _read_init_version_text(
+        eff_init.read_text(encoding="utf-8"), label=str(eff_init)
+    )
+    if not (pyproject_ver == manifest_ver == init_ver):
+        raise RuntimeError(
+            "Version parity check failed: "
+            f"pyproject.toml={pyproject_ver!r}, "
+            f"blender_manifest.toml={manifest_ver!r}, "
+            f"hoy_water_caustics/__init__.py={init_ver!r}."
+        )
+    return pyproject_ver
 
 
 def _ignore_junk(_dir: str, names: list[str]) -> set[str]:
@@ -86,25 +160,51 @@ def _run_blender_ext(blender_exe: Path, args: list[str], env: dict[str, str]) ->
     return proc
 
 
-def _verify_zip_contents(zip_path: Path, expected_core_py: list[str]) -> None:
+def _verify_zip_contents(
+    zip_path: Path,
+    expected_core_py: list[str],
+    expected_version: str,
+) -> None:
+    expected_zip_name = f"hoy_water_caustics_ext-{expected_version}.zip"
+    if zip_path.name != expected_zip_name:
+        raise RuntimeError(
+            f"Built extension zip filename mismatch: got {zip_path.name!r}, expected {expected_zip_name!r}."
+        )
+
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = [n.replace("\\", "/") for n in zf.namelist()]
+        name_set = set(names)
+        for forbidden in names:
+            lower = forbidden.lower()
+            if lower.endswith((".pyc", ".pyo")) or "/__pycache__/" in f"/{lower}/":
+                raise RuntimeError(f"Extension zip contains forbidden bytecode entry: {forbidden}")
 
-    name_set = set(names)
-    for forbidden in names:
-        lower = forbidden.lower()
-        if lower.endswith((".pyc", ".pyo")) or "/__pycache__/" in f"/{lower}/":
-            raise RuntimeError(f"Extension zip contains forbidden bytecode entry: {forbidden}")
+        required = ["blender_manifest.toml", "LICENSE", "vendor/__init__.py"]
+        for req in required:
+            if req not in name_set:
+                raise RuntimeError(f"Extension zip missing required entry {req!r}")
 
-    required = ["blender_manifest.toml", "LICENSE", "vendor/__init__.py"]
-    for req in required:
-        if req not in name_set:
-            raise RuntimeError(f"Extension zip missing required entry {req!r}")
+        for py_name in expected_core_py:
+            entry = f"vendor/hoy_water_caustics/{py_name}"
+            if entry not in name_set:
+                raise RuntimeError(f"Extension zip missing vendored module {entry!r}")
 
-    for py_name in expected_core_py:
-        entry = f"vendor/hoy_water_caustics/{py_name}"
-        if entry not in name_set:
-            raise RuntimeError(f"Extension zip missing vendored module {entry!r}")
+        zip_manifest_ver = _read_toml_version_bytes(
+            zf.read("blender_manifest.toml"),
+            section=None,
+            label=f"{zip_path.name}:blender_manifest.toml",
+        )
+        zip_init_ver = _read_init_version_text(
+            zf.read("vendor/hoy_water_caustics/__init__.py").decode("utf-8"),
+            label=f"{zip_path.name}:vendor/hoy_water_caustics/__init__.py",
+        )
+        if zip_manifest_ver != expected_version or zip_init_ver != expected_version:
+            raise RuntimeError(
+                "Embedded extension zip version parity failed: "
+                f"expected={expected_version!r}, "
+                f"zip blender_manifest.toml={zip_manifest_ver!r}, "
+                f"zip vendor/hoy_water_caustics/__init__.py={zip_init_ver!r}."
+            )
 
 
 def build_extension_zip(
@@ -121,6 +221,8 @@ def build_extension_zip(
         raise FileNotFoundError(f"Core package directory not found: {_CORE_SRC_DIR}")
     if not _LICENSE_PATH.is_file():
         raise FileNotFoundError(f"Repository LICENSE file not found: {_LICENSE_PATH}")
+
+    expected_version = verify_source_version_parity()
 
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -174,7 +276,7 @@ def build_extension_zip(
 
         # Validate built zip before publishing
         _run_blender_ext(blender, ["validate", str(built_zip)], env)
-        _verify_zip_contents(built_zip, core_py_files)
+        _verify_zip_contents(built_zip, core_py_files, expected_version)
 
         final_zip = out_dir / built_zip.name
         shutil.copy2(built_zip, final_zip)

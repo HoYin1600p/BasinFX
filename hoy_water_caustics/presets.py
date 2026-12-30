@@ -101,6 +101,14 @@ _PRESETS: tuple[WaterPreset, ...] = (
                 amplitude_m=0.022,
             ),
             rain=EmitterRainConfig(enabled=False),
+            foam=FoamConfig(
+                enabled=False,
+                steepness_threshold=0.14,
+                curvature_threshold=0.85,
+                decay_per_s=1.5,
+                shore_depth_m=0.22,
+                splash_threshold=0.25,
+            ),
         ),
         lookdev=LookdevPreset(
             projection_mode="GOBO_PLUS_ABSORPTION",
@@ -316,6 +324,14 @@ _PRESETS: tuple[WaterPreset, ...] = (
                 amplitude_m=0.014,
             ),
             rain=EmitterRainConfig(enabled=False),
+            foam=FoamConfig(
+                enabled=False,
+                steepness_threshold=0.14,
+                curvature_threshold=1.35,
+                decay_per_s=1.6,
+                shore_depth_m=0.25,
+                splash_threshold=0.25,
+            ),
         ),
         lookdev=LookdevPreset(
             projection_mode="SHADER_PROJECTION",
@@ -349,6 +365,14 @@ _PRESETS: tuple[WaterPreset, ...] = (
                 rate_hz=2.5,
                 radius_m=0.10,
                 amplitude_m=0.12,
+            ),
+            foam=FoamConfig(
+                enabled=False,
+                steepness_threshold=0.14,
+                curvature_threshold=2.0,
+                decay_per_s=1.5,
+                shore_depth_m=0.16,
+                splash_threshold=0.28,
             ),
         ),
         lookdev=LookdevPreset(

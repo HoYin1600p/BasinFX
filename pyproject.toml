@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hoy-water-caustics"
-version = "0.1.0"
+version = "0.2.0"
 description = "CPU damped wave simulator and OpenEXR HDR caustics baker with Blender 5.2 integration"
 readme = "README.md"
 license = {text = "MIT"}

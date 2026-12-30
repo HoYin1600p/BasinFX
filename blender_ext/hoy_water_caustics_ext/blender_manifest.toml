@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "hoy_water_caustics_ext"
-version = "0.1.0"
+version = "0.2.0"
 name = "HoY Water Caustics"
 tagline = "Bake animated water ripples and HDR caustics"
 maintainer = "HoYin1600p <hoyin1600p@gmail.com>"
