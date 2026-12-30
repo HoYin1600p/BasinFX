@@ -9,9 +9,6 @@ import bpy
 
 from . import _rig_ownership as own_mod
 from ._fountain_common import (
-    _MAX_IMPACT_SPOTS,
-    _MAX_SUBDIV_FACES,
-    _MAX_TOTAL_SPLASH_DROPLETS,
     KEY_CORE_GROUP_KIND,
     KEY_CORE_MANAGED_NG,
     KEY_FOAM_PARAMS_JSON,
@@ -22,6 +19,9 @@ from ._fountain_common import (
     KEY_IMPACT_SUBDIV_UID,
     KEY_MANAGED_NG,
     KEY_MANAGED_RIG_KIND,
+    _MAX_IMPACT_SPOTS,
+    _MAX_SUBDIV_FACES,
+    _MAX_TOTAL_SPLASH_DROPLETS,
     _create_point_cloud_obj,
     _find_managed_impact_ripples,
     _find_managed_impact_subdiv,
@@ -434,7 +434,7 @@ def _safe_subdiv_level(water_obj, requested_level: int) -> tuple[int, str | None
         if mod.type == "SUBSURF" and (not _same_mod(mod, own_sub)) and (mod.show_viewport or mod.show_render)
     )
     best = 0
-    for lvl in range(0, max(0, int(requested_level)) + 1):
+    for lvl in range(max(0, int(requested_level)) + 1):
         if estimate_subdiv_faces(water_obj.data, existing_lvl + lvl) <= _MAX_SUBDIV_FACES:
             best = lvl
         else:

@@ -488,8 +488,10 @@ def _restore_bound_slot(
         elif not orig_was_empty and obj.data.users == 1 and slot_idx < len(obj.material_slots):
             obj.material_slots[slot_idx].material = orig_mat
         return True, [
-            f"Retained isolated mesh copy '{obj.data.name}' on {role} "
-            f"'{obj.name}' to preserve any user edits."
+            (
+                f"Retained isolated mesh copy '{obj.data.name}' on {role} "
+                f"'{obj.name}' to preserve any user edits."
+            )
         ]
 
     if orig_was_empty:

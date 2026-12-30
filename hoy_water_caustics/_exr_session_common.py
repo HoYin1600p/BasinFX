@@ -186,7 +186,7 @@ def write_exr_atomic(
         if out is not None:
             try:
                 out.close()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 _log.debug("Failed to close OpenEXR writer for %s during cleanup", tmp_path, exc_info=True)
         try:
             if tmp_path.exists():

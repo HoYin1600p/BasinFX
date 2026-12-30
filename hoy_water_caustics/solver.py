@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 import math
 import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -21,10 +21,10 @@ from .emitters import EmitterSchedule
 
 __all__ = [
     "SIM_PHASES",
+    "IncrementalWaveSimulator",
     "LoopDiagnostics",
     "SimulatedFrame",
     "WaveSolver",
-    "IncrementalWaveSimulator",
     "laplacian_9pt",
     "simulate_height_frames",
 ]
@@ -170,7 +170,7 @@ class WaveSolver:
     def velocity_m_s(self) -> np.ndarray:
         return self._v
 
-    def clone(self) -> "WaveSolver":
+    def clone(self) -> WaveSolver:
         return WaveSolver(
             self._config,
             self._schedule,

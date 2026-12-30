@@ -485,9 +485,11 @@ def fit_physika_breakup_rig(
     _cleanup_superseded_physika(drop_ob, owner_key, safe_tag, saved_mods)
     fit_warnings = (
         [
-            f"Physika fit found zero samples for {len(fallback_jets)}/{n_jets} jet(s) "
-            f"(indices {fallback_jets}); fell back to default fountain window (~1.15 m peak / ~1 m radius). "
-            "Verify cache frames, origin XY, and fluid scale."
+            (
+                f"Physika fit found zero samples for {len(fallback_jets)}/{n_jets} jet(s) "
+                f"(indices {fallback_jets}); fell back to default fountain window (~1.15 m peak / ~1 m radius). "
+                "Verify cache frames, origin XY, and fluid scale."
+            )
         ]
         if fallback_jets
         else []

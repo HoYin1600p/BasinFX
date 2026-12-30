@@ -7,9 +7,9 @@ import math
 from pathlib import Path
 
 import bpy
+import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-import numpy as np
 
 _log = logging.getLogger(__name__)
 
@@ -280,11 +280,11 @@ def _validate_manifest_config(cfg: dict, start_frame: int, num_frames: int) -> i
 
 def _validate_manifest_header(manifest: dict) -> tuple[str, int, int, int, int, dict]:
     if not isinstance(manifest, dict):
-        raise ValueError("Manifest must be a dict.")
+        raise TypeError("Manifest must be a dict.")
     files = manifest.get("files")
     cfg = manifest.get("config")
     if not isinstance(files, dict) or not isinstance(cfg, dict):
-        raise ValueError("Manifest must contain dict 'files' and 'config' sections.")
+        raise TypeError("Manifest must contain dict 'files' and 'config' sections.")
     raw_gen = manifest.get("generation_id")
     if not isinstance(raw_gen, str) or not raw_gen.strip():
         raise ValueError("Manifest is missing required non-empty string generation_id.")

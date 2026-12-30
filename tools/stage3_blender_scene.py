@@ -12,8 +12,8 @@ import math
 from pathlib import Path
 
 import bpy
-from mathutils import Vector
 import numpy as np
+from mathutils import Vector
 
 
 def _parse_args() -> argparse.Namespace:

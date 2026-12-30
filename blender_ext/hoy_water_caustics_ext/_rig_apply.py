@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import bpy
 from mathutils import Vector
@@ -11,6 +12,50 @@ from . import _gobo_light as gobo_mod
 from . import _rig_apply_tx as tx_mod
 from . import _rig_ownership as own_mod
 from . import _rig_preflight as pre_mod
+
+_APPLY_RIG_OPTION_DEFAULTS: dict[str, Any] = {
+    "gobo_sun_energy": 5.0,
+    "gobo_spread_deg": gobo_mod.MIN_GPU_SAFE_SPREAD_DEG,
+    "gobo_auto_sharpness": True,
+    "allow_planar_gobo_on_bathymetry": False,
+    "bathymetry_used": False,
+    "surface_height_path": None,
+    "surface_height_used": False,
+    "foam_pattern_first": None,
+    "foam_used": False,
+    "foam_strength": 0.85,
+    "shore_foam_strength": 0.85,
+    "foam_color": (0.94, 0.96, 0.98),
+    "foam_roughness": 0.45,
+    "use_true_displacement": False,
+    "caustic_strength": 1.0,
+    "absorption_rgb": (0.22, 0.055, 0.035),
+    "absorption_density": 1.0,
+    "splice_into_existing_material": False,
+    "splice_apply_absorption": True,
+    "splice_into_existing_water": False,
+    "water_normal_blend": 0.85,
+    "water_shader_style": "GLASS",
+    "tile_world_xy": False,
+    "offshore_fade_start_m": 0.0,
+    "offshore_fade_end_m": 0.0,
+    "target_materials": None,
+    "receiver_collection": None,
+    "secondary_caustics_pattern_first": None,
+    "secondary_manifest": None,
+    "secondary_seq_dir": None,
+    "caustic_golden_mix": 0.0,
+    "caustic_contrast": 1.0,
+    "caustic_camera_max_peak": 0.0,
+    "fix_open_sheet_normals": False,
+}
+
+
+def _resolve_apply_options(options: dict[str, Any]) -> dict[str, Any]:
+    for key in options:
+        if key not in _APPLY_RIG_OPTION_DEFAULTS:
+            raise TypeError(f"apply_water_caustic_rig() got an unexpected keyword argument '{key}'")
+    return {**_APPLY_RIG_OPTION_DEFAULTS, **options}
 
 _APPLY_PARAM_KEYS = frozenset({
     "height_pattern_first", "normal_pattern_first", "caustics_pattern_first",
@@ -541,68 +586,58 @@ def apply_water_caustic_rig(
     ior: float = 1.333,
     sun_obj=None,
     sun_dir: tuple[float, float, float] = (0.25, -0.20, -0.947),
-    gobo_sun_energy: float = 5.0,
-    gobo_spread_deg: float = gobo_mod.MIN_GPU_SAFE_SPREAD_DEG,
-    gobo_auto_sharpness: bool = True,
     projection_mode: str = "GOBO_PLUS_ABSORPTION",
-    allow_planar_gobo_on_bathymetry: bool = False,
-    bathymetry_used: bool = False,
-    surface_height_path: str | Path | None = None,
-    surface_height_used: bool = False,
-    foam_pattern_first: str | Path | None = None,
-    foam_used: bool = False,
-    foam_strength: float = 0.85,
-    shore_foam_strength: float = 0.85,
-    foam_color: tuple[float, float, float] = (0.94, 0.96, 0.98),
-    foam_roughness: float = 0.45,
-    use_true_displacement: bool = False,
-    caustic_strength: float = 1.0,
-    absorption_rgb: tuple[float, float, float] = (0.22, 0.055, 0.035),
-    absorption_density: float = 1.0,
-    apply_h3_cycles_preset: bool = True,
-    cpu_only: bool = False,
     manifest: dict | None = None,
     seq_dir: str | Path | None = None,
-    splice_into_existing_material: bool = False,
-    splice_apply_absorption: bool = True,
-    splice_into_existing_water: bool = False,
-    water_normal_blend: float = 0.85,
-    water_shader_style: str = "GLASS",
+    apply_h3_cycles_preset: bool = True,
+    cpu_only: bool = False,
     center_xy: tuple[float, float] | None = None,
-    tile_world_xy: bool = False,
-    offshore_fade_start_m: float = 0.0,
-    offshore_fade_end_m: float = 0.0,
-    target_materials=None,
-    receiver_collection=None,
-    secondary_caustics_pattern_first: str | Path | None = None,
-    secondary_manifest: dict | None = None,
-    secondary_seq_dir: str | Path | None = None,
-    caustic_golden_mix: float = 0.0,
-    caustic_contrast: float = 1.0,
-    caustic_camera_max_peak: float = 0.0,
-    fix_open_sheet_normals: bool = False,
+    **options: Any,
 ) -> dict:
     """Assemble or update the complete managed water caustic rig."""
     from . import _caustic_splice as cs_mod
     from . import _lighting_sync as ls_mod
     from . import shader_nodes as sn
 
+    opts = _resolve_apply_options(options)
     style_u = pre_mod._validate_apply_inputs(
-        water_obj, floor_obj, projection_mode, water_shader_style,
-        offshore_fade_start_m, offshore_fade_end_m,
+        water_obj, floor_obj, projection_mode, opts["water_shader_style"],
+        opts["offshore_fade_start_m"], opts["offshore_fade_end_m"],
     )
-    target_materials = list(target_materials) if target_materials is not None else None
+    target_materials = list(opts["target_materials"]) if opts["target_materials"] is not None else None
+    opts["target_materials"] = target_materials
+    receiver_collection = opts["receiver_collection"]
+    splice_into_existing_material = opts["splice_into_existing_material"]
+    splice_into_existing_water = opts["splice_into_existing_water"]
     if getattr(bpy.context, "view_layer", None) is not None:
         bpy.context.view_layer.update()
 
-    params = {k: v for k, v in locals().items() if k in _APPLY_PARAM_KEYS}
+    merged = {
+        **opts,
+        "height_pattern_first": height_pattern_first,
+        "normal_pattern_first": normal_pattern_first,
+        "caustics_pattern_first": caustics_pattern_first,
+        "start_frame": start_frame,
+        "num_frames": num_frames,
+        "is_loop": is_loop,
+        "domain_size_m": domain_size_m,
+        "depth_m": depth_m,
+        "dx_m": dx_m,
+        "mode": mode,
+        "ior": ior,
+        "sun_obj": sun_obj,
+        "sun_dir": sun_dir,
+        "manifest": manifest,
+        "seq_dir": seq_dir,
+    }
+    params = {k: v for k, v in merged.items() if k in _APPLY_PARAM_KEYS}
     params["style_u"] = style_u
     prep = _preflight_and_prepare_rig(
         sn, cs_mod, scene, water_obj, floor_obj, params,
         projection_mode=projection_mode,
-        allow_planar_gobo_on_bathymetry=allow_planar_gobo_on_bathymetry,
+        allow_planar_gobo_on_bathymetry=opts["allow_planar_gobo_on_bathymetry"],
         center_xy=center_xy,
-        fix_open_sheet_normals=fix_open_sheet_normals,
+        fix_open_sheet_normals=opts["fix_open_sheet_normals"],
     )
     resolved = prep["resolved"]
     rig_id = prep["rig_id"]

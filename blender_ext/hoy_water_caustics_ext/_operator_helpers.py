@@ -8,8 +8,7 @@ from pathlib import Path
 
 import bpy
 
-from . import _core_bridge
-from . import shader_nodes
+from . import _core_bridge, shader_nodes
 
 _log = logging.getLogger(__name__)
 

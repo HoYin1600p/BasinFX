@@ -58,30 +58,30 @@ from .solver import IncrementalWaveSimulator
 _log = logging.getLogger(__name__)
 
 __all__ = [
-    "StrictJsonError",
-    "ExrIOError",
-    "OutputDirectoryExistsError",
-    "OutputDirectoryUnsafeError",
-    "OutputDirectoryLockedError",
-    "OutputDirectoryInUseError",
-    "OutputDirectoryRecoveryError",
-    "BakeCancelledError",
     "STAGE_MARKER_FILENAME",
     "TX_JOURNAL_SUFFIX",
-    "loads_strict_json",
-    "dumps_strict_json",
-    "write_json_atomic",
-    "read_and_validate_manifest_file",
-    "validate_existing_manifest",
+    "BakeCancelledError",
+    "BakeSession",
+    "ExrIOError",
+    "OutputDirectoryExistsError",
+    "OutputDirectoryInUseError",
+    "OutputDirectoryLockedError",
+    "OutputDirectoryRecoveryError",
+    "OutputDirectoryUnsafeError",
+    "RelightSession",
+    "StrictJsonError",
+    "bake_sequence_to_dir",
     "derive_canonical_sequence_files",
-    "write_exr",
-    "read_exr",
+    "dumps_strict_json",
     "load_bathymetry_exr",
     "load_surface_height_exr",
-    "BakeSession",
-    "bake_sequence_to_dir",
-    "RelightSession",
+    "loads_strict_json",
+    "read_and_validate_manifest_file",
+    "read_exr",
     "relight_sequence_from_dir",
+    "validate_existing_manifest",
+    "write_exr",
+    "write_json_atomic",
 ]
 
 
@@ -90,7 +90,7 @@ def _get_generator_version() -> str:
         from . import __version__
 
         return str(__version__)
-    except Exception:
+    except (ImportError, AttributeError):
         return "0.2.0"
 
 

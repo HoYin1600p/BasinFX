@@ -6,13 +6,12 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from typing import ClassVar
 
 import bpy
 
-from . import _core_bridge
+from . import _core_bridge, gn_ripples, shader_nodes
 from . import _rig_ownership as own_mod
-from . import gn_ripples
-from . import shader_nodes
 from ._operator_helpers import (
     _ACTIVE_SESSIONS,
     _MIN_STEP_INTERVAL_S,
@@ -39,7 +38,7 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
     bl_idname = "hoy_water.bake_sequence"
     bl_label = "Bake Water Caustics"
     bl_description = "Bake animated water height, normal, and HDR caustics OpenEXR sequences"
-    bl_options = {"REGISTER"}
+    bl_options: ClassVar[set[str]] = {"REGISTER"}
 
     _timer = None
     _token: str | None = None
@@ -271,7 +270,7 @@ class HOY_OT_apply_water_caustic_rig(bpy.types.Operator):
     bl_idname = "hoy_water.apply_water_caustic_rig"
     bl_label = "Apply Water Caustic Rig"
     bl_description = "Bind baked EXR sequences to water, floor, and gobo/shader projection rig"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -967,6 +966,8 @@ CLASSES = (
 
 __all__ = [
     "CLASSES",
+    "_ACTIVE_SESSIONS",
+    "_MIN_STEP_INTERVAL_S",
     "HOY_OT_apply_impact_contact_rig",
     "HOY_OT_apply_water_caustic_rig",
     "HOY_OT_apply_water_preset",
@@ -979,8 +980,6 @@ __all__ = [
     "HOY_OT_fit_physika_breakup_rig",
     "HOY_OT_fix_water_normals",
     "HOY_OT_sync_lighting_preset",
-    "_ACTIVE_SESSIONS",
-    "_MIN_STEP_INTERVAL_S",
     "_apply_scene_fps",
     "_build_simulation_config",
     "_close_session_entry",

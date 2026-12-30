@@ -207,9 +207,11 @@ def _resolve_effective_projection_mode(
     )
     if fade_oversized:
         return "SHADER_PROJECTION", [
-            f"Auto-switched projection_mode from '{projection_mode}' to 'SHADER_PROJECTION' "
-            f"because floor '{floor_obj.name}' extends beyond offshore_fade_end_m="
-            f"{float(offshore_fade_end_m):.2f}m (prevents dark cutoffs outside the gobo fade box)."
+            (
+                f"Auto-switched projection_mode from '{projection_mode}' to 'SHADER_PROJECTION' "
+                f"because floor '{floor_obj.name}' extends beyond offshore_fade_end_m="
+                f"{float(offshore_fade_end_m):.2f}m (prevents dark cutoffs outside the gobo fade box)."
+            )
         ]
     if (bathymetry_used or emergent or non_planar_water) and not allow_planar_gobo_on_bathymetry:
         if bathymetry_used:
@@ -219,8 +221,10 @@ def _resolve_effective_projection_mode(
         else:
             reason = "emergent floor geometry above water plane"
         return "SHADER_PROJECTION", [
-            f"Auto-switched projection_mode from '{projection_mode}' to 'SHADER_PROJECTION' "
-            f"due to {reason}. Set allow_planar_gobo_on_bathymetry=True to override."
+            (
+                f"Auto-switched projection_mode from '{projection_mode}' to 'SHADER_PROJECTION' "
+                f"due to {reason}. Set allow_planar_gobo_on_bathymetry=True to override."
+            )
         ]
     return projection_mode, []
 
@@ -273,7 +277,7 @@ def _same_mod(a, b) -> bool:
 
 def _max_subdiv_level(fountain_rigs, mesh_data, base_other_lvl: int, max_lvl: int) -> int:
     best_lvl = 0
-    for lvl in range(0, max_lvl + 1):
+    for lvl in range(max_lvl + 1):
         if fountain_rigs.estimate_subdiv_faces(mesh_data, base_other_lvl + lvl) <= _MAX_WATER_SUBDIV_FACES:
             best_lvl = lvl
         else:

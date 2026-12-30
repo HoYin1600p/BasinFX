@@ -414,7 +414,7 @@ def check_sequence_and_noise(
     off28_y = ops.rec709_luminance(off28_rgb)
     ref_scale = max(1e-9, float(np.percentile(on28_y, 95)))
     sunlit_pool_mask = (on28_y - off28_y) > (0.12 * ref_scale)
-    min_coverage = int(math.ceil(0.05 * on28_y.size))
+    min_coverage = math.ceil(0.05 * on28_y.size)
     sunlit_px = int(np.sum(sunlit_pool_mask))
     if sunlit_px < min_coverage:
         return {

@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
 from _stage3_checks import (
     GateCallbacks,
     _is_cpu_device_label,

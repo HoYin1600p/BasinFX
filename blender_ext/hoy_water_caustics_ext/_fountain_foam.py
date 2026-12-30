@@ -193,7 +193,7 @@ def _isolate_shared_foam_mat(water_obj, slot_idx: int, mat):
         water_obj[KEY_FOAM_SLOT_LINK] = slot.link
         water_obj[KEY_FOAM_SLOT_WAS_EMPTY] = slot.material is None
     water_obj[KEY_FOAM_SLOT_IDX] = slot_idx
-    base_name = mat.name[:-11] if mat.name.endswith("_ImpactCopy") else mat.name
+    base_name = mat.name.removesuffix("_ImpactCopy")
     copied = mat.copy()
     copied.name = f"{base_name}_ImpactCopy"
     copied[KEY_MANAGED_NG] = True

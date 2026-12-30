@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections import deque
 import logging
 import math
+from collections import deque
 
 import bpy
 from mathutils import Vector
