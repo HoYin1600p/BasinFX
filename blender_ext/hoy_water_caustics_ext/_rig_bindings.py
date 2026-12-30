@@ -9,6 +9,24 @@ import bpy
 from . import _rig_ownership as own_mod
 
 
+def _filter_removable_water_keys(water_obj, keys: tuple[str, ...]) -> tuple[str, ...]:
+    """Drop water keys that still hold an unresolved UID with a matching live candidate modifier."""
+    return tuple(
+        k
+        for k in keys
+        if not (
+            k == own_mod.KEY_WATER_SUBSURF_UID
+            and own_mod.has_stored_uid(water_obj, k)
+            and own_mod.has_water_subsurf_candidate(water_obj)
+        )
+        and not (
+            k == own_mod.KEY_WATER_SPRAY_UID
+            and own_mod.has_stored_uid(water_obj, k)
+            and own_mod.has_managed_spray_candidate(water_obj)
+        )
+    )
+
+
 def retire_floor_ll_metadata(
     floor_obj,
     *,
@@ -314,9 +332,9 @@ def resolve_water_rig_id(water_obj) -> tuple[str, bool]:
 
     new_rig_id = uuid.uuid4().hex
     water_obj[own_mod.KEY_WATER_RIG_ID] = new_rig_id
-    dup_keys = [
-        k
-        for k in (
+    dup_keys = _filter_removable_water_keys(
+        water_obj,
+        (
             own_mod.KEY_WATER_GOBO_OBJ,
             own_mod.KEY_WATER_FLOOR_OBJ,
             own_mod.KEY_WATER_SUN_OBJ,
@@ -329,19 +347,9 @@ def resolve_water_rig_id(water_obj) -> tuple[str, bool]:
             own_mod.KEY_WATER_SLOT_WAS_EMPTY,
             own_mod.KEY_WATER_ORIG_MESH,
             own_mod.KEY_WATER_COPIED_MESH,
-        )
-        if not (
-            k == own_mod.KEY_WATER_SUBSURF_UID
-            and own_mod.has_stored_uid(water_obj, k)
-            and own_mod.has_water_subsurf_candidate(water_obj)
-        )
-        and not (
-            k == own_mod.KEY_WATER_SPRAY_UID
-            and own_mod.has_stored_uid(water_obj, k)
-            and own_mod.has_managed_spray_candidate(water_obj)
-        )
-    ]
-    own_mod._del_keys(water_obj, tuple(dup_keys))
+        ),
+    )
+    own_mod._del_keys(water_obj, dup_keys)
     return new_rig_id, True
 
 

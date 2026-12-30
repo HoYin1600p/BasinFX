@@ -15,6 +15,29 @@ __all__ = [
 ]
 
 
+def _bilinear_grid_coords(
+    gx: np.ndarray,
+    gy: np.ndarray,
+    r: int,
+    mode: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute wrapped or clamped bilinear corner indices and fractional weights."""
+    ix = np.floor(gx).astype(np.int64)
+    iy = np.floor(gy).astype(np.int64)
+    fx = gx - ix.astype(np.float64)
+    fy = gy - iy.astype(np.float64)
+    if mode == "periodic":
+        return ix % r, (ix + 1) % r, iy % r, (iy + 1) % r, fx, fy
+    return (
+        np.clip(ix, 0, r - 1),
+        np.clip(ix + 1, 0, r - 1),
+        np.clip(iy, 0, r - 1),
+        np.clip(iy + 1, 0, r - 1),
+        fx,
+        fy,
+    )
+
+
 def bilinear_sample_2d(
     grid: np.ndarray,
     gx: np.ndarray,
@@ -25,21 +48,7 @@ def bilinear_sample_2d(
     r = grid.shape[0]
     gx_f = np.asarray(gx, dtype=np.float64)
     gy_f = np.asarray(gy, dtype=np.float64)
-    ix = np.floor(gx_f).astype(np.int64)
-    iy = np.floor(gy_f).astype(np.int64)
-    fx = gx_f - ix.astype(np.float64)
-    fy = gy_f - iy.astype(np.float64)
-
-    if mode == "periodic":
-        ix0 = ix % r
-        ix1 = (ix + 1) % r
-        iy0 = iy % r
-        iy1 = (iy + 1) % r
-    else:
-        ix0 = np.clip(ix, 0, r - 1)
-        ix1 = np.clip(ix + 1, 0, r - 1)
-        iy0 = np.clip(iy, 0, r - 1)
-        iy1 = np.clip(iy + 1, 0, r - 1)
+    ix0, ix1, iy0, iy1, fx, fy = _bilinear_grid_coords(gx_f, gy_f, r, mode)
 
     v00 = grid[iy0, ix0].astype(np.float64, copy=False)
     v10 = grid[iy0, ix1].astype(np.float64, copy=False)
@@ -63,35 +72,18 @@ def bilinear_splat_add(
         return
     r = accum.shape[0]
     r_sq = r * r
-    ix = np.floor(gx).astype(np.int64)
-    iy = np.floor(gy).astype(np.int64)
-    fx = gx - ix.astype(np.float64)
-    fy = gy - iy.astype(np.float64)
-
-    if mode == "periodic":
-        ix0 = ix % r
-        ix1 = (ix + 1) % r
-        iy0 = iy % r
-        iy1 = (iy + 1) % r
-    else:
-        ix0 = np.clip(ix, 0, r - 1)
-        ix1 = np.clip(ix + 1, 0, r - 1)
-        iy0 = np.clip(iy, 0, r - 1)
-        iy1 = np.clip(iy + 1, 0, r - 1)
+    ix0, ix1, iy0, iy1, fx, fy = _bilinear_grid_coords(gx, gy, r, mode)
 
     omx = 1.0 - fx
     omy = 1.0 - fy
-    w = weights
-    w00 = (omx * omy) * w
-    w10 = (fx * omy) * w
-    w01 = (omx * fy) * w
-    w11 = (fx * fy) * w
-
     flat = accum.ravel()
-    flat += np.bincount(iy0 * r + ix0, weights=w00, minlength=r_sq)
-    flat += np.bincount(iy0 * r + ix1, weights=w10, minlength=r_sq)
-    flat += np.bincount(iy1 * r + ix0, weights=w01, minlength=r_sq)
-    flat += np.bincount(iy1 * r + ix1, weights=w11, minlength=r_sq)
+    for iy_idx, ix_idx, w_corner in (
+        (iy0, ix0, (omx * omy) * weights),
+        (iy0, ix1, (fx * omy) * weights),
+        (iy1, ix0, (omx * fy) * weights),
+        (iy1, ix1, (fx * fy) * weights),
+    ):
+        flat += np.bincount(iy_idx * r + ix_idx, weights=w_corner, minlength=r_sq)
 
 
 def _convolve_1d_axis(
@@ -101,21 +93,14 @@ def _convolve_1d_axis(
     pad_mode: str,
 ) -> np.ndarray:
     radius = kernel.shape[0] // 2
-    if axis == 1:
-        padded = np.pad(arr, ((0, 0), (radius, radius)), mode=pad_mode)
-        width = arr.shape[1]
-        out = np.zeros_like(arr, dtype=np.float64)
-        for k_idx, weight in enumerate(kernel):
-            if weight != 0.0:
-                out += float(weight) * padded[:, k_idx : k_idx + width]
-        return out
-    padded = np.pad(arr, ((radius, radius), (0, 0)), mode=pad_mode)
-    height = arr.shape[0]
-    out = np.zeros_like(arr, dtype=np.float64)
+    work = arr if axis == 1 else arr.T
+    padded = np.pad(work, ((0, 0), (radius, radius)), mode=pad_mode)
+    width = work.shape[1]
+    out = np.zeros_like(work, dtype=np.float64)
     for k_idx, weight in enumerate(kernel):
         if weight != 0.0:
-            out += float(weight) * padded[k_idx : k_idx + height, :]
-    return out
+            out += float(weight) * padded[:, k_idx : k_idx + width]
+    return out if axis == 1 else out.T
 
 
 def gaussian_blur_2d(image: np.ndarray, sigma_px: float, mode: str) -> np.ndarray:

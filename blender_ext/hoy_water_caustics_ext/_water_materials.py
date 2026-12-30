@@ -28,9 +28,9 @@ def _build_water_foam_coat(
     sn,
     comb_uv,
     fade_sock,
-    base_bsdf,
+    surf_sock,
     transparent,
-    shadow_mul,
+    shadow_mul_sock,
     *,
     foam_img,
     ext: str,
@@ -42,9 +42,13 @@ def _build_water_foam_coat(
     foam_color: tuple[float, float, float],
     foam_roughness: float,
     ior: float,
+    nmap_sock=None,
+    loc_offset: tuple[float, float] = (0.0, 0.0),
+    mix_location: tuple[float, float] = (560.0, 120.0),
 ):
+    ox, oy = loc_offset
     tex_f = nt.nodes.new("ShaderNodeTexImage")
-    tex_f.location = (-20, -420)
+    tex_f.location = (-20 + ox, -420 + oy)
     tex_f.image = foam_img
     tex_f.extension = ext
     tex_f.interpolation = "Linear"
@@ -52,37 +56,37 @@ def _build_water_foam_coat(
     nt.links.new(comb_uv.outputs["Vector"], tex_f.inputs["Vector"])
 
     sep_f = nt.nodes.new("ShaderNodeSeparateXYZ")
-    sep_f.location = (180, -420)
+    sep_f.location = (180 + ox, -420 + oy)
     nt.links.new(tex_f.outputs["Color"], sep_f.inputs["Vector"])
 
-    f_crest = sn._new_math(nt, "MULTIPLY", location=(320, -340))
+    f_crest = sn._new_math(nt, "MULTIPLY", location=(320 + ox, -340 + oy))
     f_crest.inputs[1].default_value = float(foam_strength)
     nt.links.new(sep_f.outputs["X"], f_crest.inputs[0])
 
-    f_shore = sn._new_math(nt, "MULTIPLY", location=(320, -440))
+    f_shore = sn._new_math(nt, "MULTIPLY", location=(320 + ox, -440 + oy))
     f_shore.inputs[1].default_value = float(shore_foam_strength)
     nt.links.new(sep_f.outputs["Y"], f_shore.inputs[0])
 
-    f_splash = sn._new_math(nt, "MULTIPLY", location=(320, -540))
+    f_splash = sn._new_math(nt, "MULTIPLY", location=(320 + ox, -540 + oy))
     f_splash.inputs[1].default_value = 0.35 * float(foam_strength)
     nt.links.new(sep_f.outputs["Z"], f_splash.inputs[0])
 
-    f_max1 = sn._new_math(nt, "MAXIMUM", location=(460, -380))
+    f_max1 = sn._new_math(nt, "MAXIMUM", location=(460 + ox, -380 + oy))
     nt.links.new(f_crest.outputs["Value"], f_max1.inputs[0])
     nt.links.new(f_shore.outputs["Value"], f_max1.inputs[1])
 
-    foam_cov = sn._new_math(nt, "MAXIMUM", location=(580, -440), clamp=True)
+    foam_cov = sn._new_math(nt, "MAXIMUM", location=(580 + ox, -440 + oy), clamp=True)
     nt.links.new(f_max1.outputs["Value"], foam_cov.inputs[0])
     nt.links.new(f_splash.outputs["Value"], foam_cov.inputs[1])
     foam_cov_sock = foam_cov.outputs["Value"]
     if fade_sock is not None:
-        foam_fade = sn._new_math(nt, "MULTIPLY", location=(660, -440), clamp=True)
+        foam_fade = sn._new_math(nt, "MULTIPLY", location=(660 + ox, -440 + oy), clamp=True)
         nt.links.new(foam_cov_sock, foam_fade.inputs[0])
         nt.links.new(fade_sock, foam_fade.inputs[1])
         foam_cov_sock = foam_fade.outputs["Value"]
 
     foam_bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    foam_bsdf.location = (380, -240)
+    foam_bsdf.location = (380 + ox, -240 + oy)
     foam_bsdf.inputs["Base Color"].default_value = (
         float(foam_color[0]),
         float(foam_color[1]),
@@ -95,31 +99,33 @@ def _build_water_foam_coat(
         foam_bsdf.inputs["IOR"].default_value = float(ior)
     if "Subsurface Weight" in foam_bsdf.inputs:
         foam_bsdf.inputs["Subsurface Weight"].default_value = 0.15
+    if nmap_sock is not None:
+        nt.links.new(nmap_sock, foam_bsdf.inputs["Normal"])
 
-    t_mul = sn._new_math(nt, "MULTIPLY", location=(480, -560))
+    t_mul = sn._new_math(nt, "MULTIPLY", location=(480 + ox, -560 + oy))
     t_mul.inputs[1].default_value = -0.75
     nt.links.new(foam_cov_sock, t_mul.inputs[0])
-    t_add = sn._new_math(nt, "ADD", location=(600, -560), clamp=True)
+    t_add = sn._new_math(nt, "ADD", location=(600 + ox, -560 + oy), clamp=True)
     t_add.inputs[1].default_value = 1.0
     nt.links.new(t_mul.outputs["Value"], t_add.inputs[0])
-    t_floor = sn._new_math(nt, "MAXIMUM", location=(720, -560), clamp=True)
+    t_floor = sn._new_math(nt, "MAXIMUM", location=(720 + ox, -560 + oy), clamp=True)
     t_floor.inputs[1].default_value = 0.25
     nt.links.new(t_add.outputs["Value"], t_floor.inputs[0])
     t_rgb = nt.nodes.new("ShaderNodeCombineXYZ")
-    t_rgb.location = (840, -560)
+    t_rgb.location = (840 + ox, -560 + oy)
     for ch in ("X", "Y", "Z"):
         nt.links.new(t_floor.outputs["Value"], t_rgb.inputs[ch])
 
-    t_shadow_mix = sn._new_mix_rgba(nt, location=(980, -480), clamp_factor=True)
-    nt.links.new(shadow_mul.outputs["Value"], sn._sock_by_name_type(t_shadow_mix.inputs, "Factor", "VALUE"))
+    t_shadow_mix = sn._new_mix_rgba(nt, location=(980 + ox, -480 + oy), clamp_factor=True)
+    nt.links.new(shadow_mul_sock, sn._sock_by_name_type(t_shadow_mix.inputs, "Factor", "VALUE"))
     sn._sock_by_name_type(t_shadow_mix.inputs, "A", "RGBA").default_value = (1.0, 1.0, 1.0, 1.0)
     nt.links.new(t_rgb.outputs["Vector"], sn._sock_by_name_type(t_shadow_mix.inputs, "B", "RGBA"))
     nt.links.new(sn._sock_by_name_type(t_shadow_mix.outputs, "Result", "RGBA"), transparent.inputs["Color"])
 
     mix_foam = nt.nodes.new("ShaderNodeMixShader")
-    mix_foam.location = (560, 120)
+    mix_foam.location = mix_location
     nt.links.new(foam_cov_sock, mix_foam.inputs["Fac"])
-    nt.links.new(base_bsdf.outputs["BSDF"], mix_foam.inputs[1])
+    nt.links.new(surf_sock, mix_foam.inputs[1])
     nt.links.new(foam_bsdf.outputs["BSDF"], mix_foam.inputs[2])
     return foam_bsdf, mix_foam.outputs["Shader"]
 
@@ -282,7 +288,7 @@ def build_water_material(
 
     if foam_img is not None:
         foam_bsdf, water_surface_sock = _build_water_foam_coat(
-            nt, sn, comb, fade_sock, base_bsdf, transparent, shadow_mul,
+            nt, sn, comb, fade_sock, base_bsdf.outputs["BSDF"], transparent, shadow_mul.outputs["Value"],
             foam_img=foam_img, ext=ext, start_frame=start_frame, num_frames=num_frames,
             is_loop=is_loop, foam_strength=foam_strength, shore_foam_strength=shore_foam_strength,
             foam_color=foam_color, foam_roughness=foam_roughness, ior=ior,

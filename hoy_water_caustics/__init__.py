@@ -2,179 +2,19 @@
 
 from __future__ import annotations
 
-from .caustics import (
-    BathymetryAcceleration,
-    CausticsResult,
-    ChannelRayDiagnostics,
-    FrameOpticsStepper,
-    apply_soft_knee_cap,
-    compute_frame_optics,
-    compute_normals,
-    compute_normals_and_gradients,
-    decode_opengl_normal,
-    effective_caustics_blur_px,
-    encode_opengl_normal,
-    gaussian_blur_2d,
-    prepare_bathymetry,
-    refract_snell,
-    trace_bathymetry_dda,
-)
-from .config import (
-    CAUSTICS_MAX_PEAK_MIN,
-    CAUSTICS_MAX_PEAK_WARN_LOW,
-    CAUSTICS_PEAK_WARN_THRESHOLD,
-    DEFAULT_MAX_DISK_BYTES,
-    DEFAULT_MAX_RAM_BYTES,
-    MAX_COURANT,
-    MAX_DDA_ITERS_PER_UNIT,
-    MAX_DDA_STEPS,
-    MAX_FRAMES,
-    MAX_RAIN_EVENTS,
-    MAX_RAYS_PER_CHUNK,
-    MAX_SUBSTEPS,
-    MAX_SUBSTEPS_PER_UNIT,
-    MIN_SUN_ELEVATION_DEG,
-    VALID_BIT_DEPTHS,
-    VALID_COMPRESSIONS,
-    VALID_MODES,
-    VERIFY_FILES_PER_UNIT,
-    BakeCancelledError,
-    ConfigValidationError,
-    EmitterJetConfig,
-    EmitterRainConfig,
-    EmitterWakeConfig,
-    EmitterWakeWaypoint,
-    ExrIOError,
-    FoamConfig,
-    InitialSpectrumConfig,
-    OutputDirectoryExistsError,
-    OutputDirectoryInUseError,
-    OutputDirectoryLockedError,
-    OutputDirectoryRecoveryError,
-    OutputDirectoryUnsafeError,
-    ResolvedStepping,
-    ResourceEstimate,
-    SimulationConfig,
-    SolverNumericalError,
-    StrictJsonError,
-    WaterCausticsError,
-    config_from_dict,
-    config_to_dict,
-    count_available_spectrum_modes,
-    sky_angles_from_sun_dir,
-    sun_dir_from_sky_angles,
-)
-from .emitters import EmitterSchedule
-from .foam import (
-    FoamAccumulator,
-    FoamFrameResult,
-    compute_foam_sequence,
-)
-from .presets import (
-    PRESET_NAMES,
-    LookdevPreset,
-    WaterPreset,
-    get_preset,
-    list_presets,
-    lookdev_to_dict,
-    preset_config_dict,
-    preset_to_dict,
-)
-from .solver import (
-    SIM_PHASES,
-    IncrementalWaveSimulator,
-    LoopDiagnostics,
-    SimulatedFrame,
-    WaveSolver,
-    laplacian_9pt,
-    simulate_height_frames,
-)
+from . import caustics as _caustics
+from . import config as _config
+from . import emitters as _emitters
+from . import foam as _foam
+from . import presets as _presets
+from . import solver as _solver
 
 __version__ = "0.2.0"
 
-__all__ = [
-    "__version__",
-    # Exceptions
-    "WaterCausticsError",
-    "ConfigValidationError",
-    "StrictJsonError",
-    "ExrIOError",
-    "OutputDirectoryExistsError",
-    "OutputDirectoryUnsafeError",
-    "OutputDirectoryLockedError",
-    "OutputDirectoryInUseError",
-    "OutputDirectoryRecoveryError",
-    "SolverNumericalError",
-    "BakeCancelledError",
-    # Constants
-    "MAX_COURANT",
-    "MAX_SUBSTEPS",
-    "MAX_FRAMES",
-    "MAX_RAIN_EVENTS",
-    "MAX_RAYS_PER_CHUNK",
-    "MAX_DDA_STEPS",
-    "MAX_DDA_ITERS_PER_UNIT",
-    "MAX_SUBSTEPS_PER_UNIT",
-    "VERIFY_FILES_PER_UNIT",
-    "DEFAULT_MAX_DISK_BYTES",
-    "DEFAULT_MAX_RAM_BYTES",
-    "MIN_SUN_ELEVATION_DEG",
-    "CAUSTICS_MAX_PEAK_MIN",
-    "CAUSTICS_MAX_PEAK_WARN_LOW",
-    "CAUSTICS_PEAK_WARN_THRESHOLD",
-    "VALID_MODES",
-    "VALID_BIT_DEPTHS",
-    "VALID_COMPRESSIONS",
-    "SIM_PHASES",
-    # Config
-    "count_available_spectrum_modes",
-    "sun_dir_from_sky_angles",
-    "sky_angles_from_sun_dir",
-    "InitialSpectrumConfig",
-    "EmitterRainConfig",
-    "EmitterJetConfig",
-    "EmitterWakeWaypoint",
-    "EmitterWakeConfig",
-    "FoamConfig",
-    "ResolvedStepping",
-    "ResourceEstimate",
-    "SimulationConfig",
-    "config_to_dict",
-    "config_from_dict",
-    # Presets
-    "LookdevPreset",
-    "WaterPreset",
-    "PRESET_NAMES",
-    "list_presets",
-    "get_preset",
-    "lookdev_to_dict",
-    "preset_to_dict",
-    "preset_config_dict",
-    # Emitters & solver
-    "EmitterSchedule",
-    "FoamFrameResult",
-    "FoamAccumulator",
-    "compute_foam_sequence",
-    "LoopDiagnostics",
-    "SimulatedFrame",
-    "WaveSolver",
-    "IncrementalWaveSimulator",
-    "laplacian_9pt",
-    "simulate_height_frames",
-    # Caustics
-    "ChannelRayDiagnostics",
-    "CausticsResult",
-    "BathymetryAcceleration",
-    "prepare_bathymetry",
-    "compute_normals_and_gradients",
-    "compute_normals",
-    "encode_opengl_normal",
-    "decode_opengl_normal",
-    "refract_snell",
-    "trace_bathymetry_dda",
-    "gaussian_blur_2d",
-    "effective_caustics_blur_px",
-    "apply_soft_knee_cap",
-    "FrameOpticsStepper",
-    "compute_frame_optics",
-]
+_SUBMODULES = (_config, _presets, _emitters, _foam, _solver, _caustics)
+__all__: list[str] = ["__version__"]
+for _mod in _SUBMODULES:
+    for _name in _mod.__all__:
+        globals()[_name] = getattr(_mod, _name)
+        __all__.append(_name)
+del _mod, _name, _SUBMODULES

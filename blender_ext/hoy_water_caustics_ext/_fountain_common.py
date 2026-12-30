@@ -464,6 +464,44 @@ class _GNBuilder:
         self.lk(set_mat.outputs["Geometry"], dst.inputs["Geometry"])
 
 
+def _init_managed_droplet_gn_tree(obj_name: str, group_kind: str):
+    """Create a managed GeometryNodeTree with standard Geometry/Droplet Scale sockets and scene time."""
+    ng = bpy.data.node_groups.new(f"HoY_GN_{obj_name}", "GeometryNodeTree")
+    ng[KEY_MANAGED_NG] = True
+    ng[KEY_CORE_GROUP_KIND] = group_kind
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Droplet Scale", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gb = _GNBuilder(ng)
+    src = gb.n("NodeGroupInput")
+    dst = gb.n("NodeGroupOutput")
+    sec = gb.n("GeometryNodeInputSceneTime").outputs["Seconds"]
+    return ng, gb, src, dst, sec
+
+
+def _create_managed_water_glass_foam_base(
+    name: str,
+    *,
+    glass_color: tuple[float, float, float, float],
+    glass_roughness: float,
+    foam_color: tuple[float, float, float, float],
+    foam_roughness: float,
+):
+    mat = bpy.data.materials.new(name)
+    mat[KEY_MANAGED_NG] = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    glass = nt.nodes.new("ShaderNodeBsdfGlass")
+    glass.inputs["Color"].default_value = glass_color
+    glass.inputs["Roughness"].default_value = float(glass_roughness)
+    glass.inputs["IOR"].default_value = 1.333
+    foam = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    foam.inputs["Base Color"].default_value = foam_color
+    foam.inputs["Roughness"].default_value = float(foam_roughness)
+    return mat, nt, out, glass, foam
+
+
 def _make_droplet_mat(name: str, froth_mix: float = 0.15, roughness: float = 0.012):
     """Create or reuse a refractive water-droplet shader with shadow-ray transparency bypass."""
     existing = bpy.data.materials.get(name)
@@ -475,18 +513,13 @@ def _make_droplet_mat(name: str, froth_mix: float = 0.15, roughness: float = 0.0
                 nd.inputs["Fac"].default_value = float(froth_mix)
         return existing
 
-    mat = bpy.data.materials.new(name)
-    mat[KEY_MANAGED_NG] = True
-    nt = mat.node_tree
-    nt.nodes.clear()
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    glass = nt.nodes.new("ShaderNodeBsdfGlass")
-    glass.inputs["Color"].default_value = (0.96, 0.99, 1.0, 1.0)
-    glass.inputs["Roughness"].default_value = float(roughness)
-    glass.inputs["IOR"].default_value = 1.333
-    foam = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    foam.inputs["Base Color"].default_value = (0.97, 0.99, 1.0, 1.0)
-    foam.inputs["Roughness"].default_value = 0.22
+    mat, nt, out, glass, foam = _create_managed_water_glass_foam_base(
+        name,
+        glass_color=(0.96, 0.99, 1.0, 1.0),
+        glass_roughness=roughness,
+        foam_color=(0.97, 0.99, 1.0, 1.0),
+        foam_roughness=0.22,
+    )
     mix_w = nt.nodes.new("ShaderNodeMixShader")
     mix_w.inputs["Fac"].default_value = float(froth_mix)
     nt.links.new(glass.outputs["BSDF"], mix_w.inputs[1])
@@ -507,18 +540,13 @@ def _make_stream_water_mat(name: str = "HoY_FountainStreamMat"):
     existing = bpy.data.materials.get(name)
     if existing is not None and existing.get(KEY_MANAGED_NG):
         return existing
-    mat = bpy.data.materials.new(name)
-    mat[KEY_MANAGED_NG] = True
-    nt = mat.node_tree
-    nt.nodes.clear()
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    glass = nt.nodes.new("ShaderNodeBsdfGlass")
-    glass.inputs["Color"].default_value = (0.95, 0.99, 1.0, 1.0)
-    glass.inputs["Roughness"].default_value = 0.015
-    glass.inputs["IOR"].default_value = 1.333
-    foam = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    foam.inputs["Base Color"].default_value = (0.96, 0.99, 1.0, 1.0)
-    foam.inputs["Roughness"].default_value = 0.22
+    mat, nt, out, glass, foam = _create_managed_water_glass_foam_base(
+        name,
+        glass_color=(0.95, 0.99, 1.0, 1.0),
+        glass_roughness=0.015,
+        foam_color=(0.96, 0.99, 1.0, 1.0),
+        foam_roughness=0.22,
+    )
     if "Specular IOR Level" in foam.inputs:
         foam.inputs["Specular IOR Level"].default_value = 0.72
     lw = nt.nodes.new("ShaderNodeLayerWeight")

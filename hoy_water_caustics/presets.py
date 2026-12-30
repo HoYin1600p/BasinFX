@@ -18,14 +18,14 @@ from .config import (
 )
 
 __all__ = [
+    "PRESET_NAMES",
     "LookdevPreset",
     "WaterPreset",
-    "PRESET_NAMES",
-    "list_presets",
     "get_preset",
+    "list_presets",
     "lookdev_to_dict",
-    "preset_to_dict",
     "preset_config_dict",
+    "preset_to_dict",
 ]
 
 
@@ -53,6 +53,9 @@ class WaterPreset:
     lookdev: LookdevPreset
 
 
+_DEFAULT_POOL_LOOKDEV = LookdevPreset()
+
+
 _PRESETS: tuple[WaterPreset, ...] = (
     WaterPreset(
         name="calm_pool",
@@ -72,15 +75,7 @@ _PRESETS: tuple[WaterPreset, ...] = (
             ),
             rain=EmitterRainConfig(enabled=False),
         ),
-        lookdev=LookdevPreset(
-            projection_mode="GOBO_PLUS_ABSORPTION",
-            caustic_strength=1.0,
-            absorption_rgb=(0.22, 0.055, 0.035),
-            absorption_density=1.0,
-            use_true_displacement=False,
-            gobo_spread_deg=0.25,
-            gobo_auto_sharpness=True,
-        ),
+        lookdev=_DEFAULT_POOL_LOOKDEV,
     ),
     WaterPreset(
         name="tropical_lagoon",
@@ -295,15 +290,7 @@ _PRESETS: tuple[WaterPreset, ...] = (
                 splash_threshold=0.20,
             ),
         ),
-        lookdev=LookdevPreset(
-            projection_mode="GOBO_PLUS_ABSORPTION",
-            caustic_strength=1.0,
-            absorption_rgb=(0.22, 0.055, 0.035),
-            absorption_density=1.0,
-            use_true_displacement=False,
-            gobo_spread_deg=0.25,
-            gobo_auto_sharpness=True,
-        ),
+        lookdev=_DEFAULT_POOL_LOOKDEV,
     ),
     WaterPreset(
         name="shallow_cove",

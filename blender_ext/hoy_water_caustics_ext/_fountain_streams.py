@@ -19,6 +19,7 @@ from ._fountain_common import (
     _delete_obj_and_cleanup,
     _find_input_socket_id,
     _GNBuilder,
+    _init_managed_droplet_gn_tree,
     _is_obj_live,
     _link_managed_obj,
     _make_droplet_mat,
@@ -69,6 +70,33 @@ def _apply_tube_attributes(
         )
 
 
+def _finalize_tube_mesh_obj(
+    name: str,
+    verts: list[tuple[float, float, float]],
+    faces: list[tuple[int, ...]],
+    rad_dirs: list[tuple[float, float, float]],
+    rad_vals: list[float],
+    segs: int,
+    ring_count: int,
+    *,
+    breakup_weights: list[float] | None,
+    tube_u: list[float] | None,
+    wave_omega: float,
+    capped: bool,
+):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    for p in me.polygons:
+        p.use_smooth = True
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    _apply_tube_attributes(
+        ob, me, rad_dirs, rad_vals, segs, ring_count, len(verts),
+        breakup_weights=breakup_weights, tube_u=tube_u, wave_omega=wave_omega, capped=capped,
+    )
+    return ob
+
+
 def _make_lathe_mesh(
     name: str,
     profile_rz: list[tuple[float, float]],
@@ -93,17 +121,10 @@ def _make_lathe_mesh(
             a = ir * segs + iseg
             b = ir * segs + ((iseg + 1) % segs)
             faces.append((a, b, (ir + 1) * segs + ((iseg + 1) % segs), (ir + 1) * segs + iseg))
-    me = bpy.data.meshes.new(name)
-    me.from_pydata(verts, [], faces)
-    for p in me.polygons:
-        p.use_smooth = True
-    me.update()
-    ob = bpy.data.objects.new(name, me)
-    _apply_tube_attributes(
-        ob, me, rad_dirs, rad_vals, segs, len(profile_rz), len(verts),
+    return _finalize_tube_mesh_obj(
+        name, verts, faces, rad_dirs, rad_vals, segs, len(profile_rz),
         breakup_weights=breakup_weights, tube_u=tube_u, wave_omega=wave_omega, capped=False,
     )
-    return ob
 
 
 def _tube_frame_normal(t: Vector, prev_n: Vector | None) -> Vector:
@@ -166,17 +187,10 @@ def _make_tube_object(
         faces.append((s_idx, jn, j))
         faces.append((e_idx, last_base + j, last_base + jn))
 
-    me = bpy.data.meshes.new(name)
-    me.from_pydata(verts, [], faces)
-    for p in me.polygons:
-        p.use_smooth = True
-    me.update()
-    ob = bpy.data.objects.new(name, me)
-    _apply_tube_attributes(
-        ob, me, rad_dirs, rad_vals, segs, n, len(verts),
+    return _finalize_tube_mesh_obj(
+        name, verts, faces, rad_dirs, rad_vals, segs, n,
         breakup_weights=breakup_weights, tube_u=tube_u, wave_omega=wave_omega, capped=True,
     )
-    return ob
 
 
 def _get_or_make_tube_beading_ng():
@@ -259,18 +273,8 @@ def _build_breakup_droplets_ng(
     r_late_end: float,
     bead_boost_val: float,
 ):
-    ng = bpy.data.node_groups.new(f"HoY_GN_{obj_name}", "GeometryNodeTree")
-    ng[KEY_MANAGED_NG] = True
-    ng[KEY_CORE_GROUP_KIND] = "breakup_droplets"
-    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-    ng.interface.new_socket("Droplet Scale", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
-    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-
-    gb = _GNBuilder(ng)
+    ng, gb, src, dst, sec = _init_managed_droplet_gn_tree(obj_name, "breakup_droplets")
     n, lk, na, mop, mr = gb.n, gb.lk, gb.na, gb.mop, gb.mr
-    src = n("NodeGroupInput")
-    dst = n("NodeGroupOutput")
-    sec = n("GeometryNodeInputSceneTime").outputs["Seconds"]
 
     ox, oy = na("arc_ox"), na("arc_oy")
     arc_r0, arc_vr = na("arc_r0"), na("arc_vr")

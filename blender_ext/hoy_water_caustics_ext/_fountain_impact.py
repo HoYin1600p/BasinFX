@@ -26,6 +26,7 @@ from ._fountain_common import (
     _find_managed_impact_ripples,
     _find_managed_impact_subdiv,
     _GNBuilder,
+    _init_managed_droplet_gn_tree,
     _is_managed_impact_ripples_mod,
     _is_managed_impact_subdiv_mod,
     _is_obj_live,
@@ -377,18 +378,8 @@ def _build_impact_splash_object(
         rig_kind="impact_splash", owner_key=uid, owner_obj=owner_obj, owner_uid=uid,
     )
 
-    ng = bpy.data.node_groups.new(f"HoY_GN_{obj_name}", "GeometryNodeTree")
-    ng[KEY_MANAGED_NG] = True
-    ng[KEY_CORE_GROUP_KIND] = "impact_splash"
-    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-    ng.interface.new_socket("Droplet Scale", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
-    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-
-    gb = _GNBuilder(ng)
+    ng, gb, src, dst, sec = _init_managed_droplet_gn_tree(obj_name, "impact_splash")
     n, lk, na, mop, mr = gb.n, gb.lk, gb.na, gb.mop, gb.mr
-    src = n("NodeGroupInput")
-    dst = n("NodeGroupOutput")
-    sec = n("GeometryNodeInputSceneTime").outputs["Seconds"]
 
     x0, y0, z0 = na("sp_x0"), na("sp_y0"), na("sp_z0")
     vx, vy, vz0 = na("sp_vx"), na("sp_vy"), na("sp_vz0")
