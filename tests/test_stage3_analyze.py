@@ -569,7 +569,7 @@ class TestStage3Analyze(unittest.TestCase):
                         "use_native_cpu": False,
                         "hybridbackforward_enable": True,
                         "hybridbackforward_lightpartition_opencl": 100.0,
-                        "pass_used": "DENOISED",
+                        "pass_used": "DENOISED",  # nosec B105
                     }
                 ),
                 encoding="utf-8",
