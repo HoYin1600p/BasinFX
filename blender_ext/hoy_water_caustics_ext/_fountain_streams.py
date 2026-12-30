@@ -924,7 +924,7 @@ def fit_physika_breakup_rig(
     saved_mods: dict = {}
     for o in meshes:
         old_mod = _fr._find_or_recover_managed_physika_breakup(o)
-        prev_uid = o[_fr.KEY_PHYS_BREAKUP_UID] if _fr.KEY_PHYS_BREAKUP_UID in o else None
+        prev_uid = o.get(_fr.KEY_PHYS_BREAKUP_UID, None)
         if old_mod is not None:
             prev_eth = None
             if old_mod.node_group is not None:
@@ -1048,7 +1048,7 @@ def fit_physika_breakup_rig(
             if not vals:
                 return fallback
             s = sorted(vals)
-            return float(s[min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))])
+            return float(s[min(len(s) - 1, max(0, round(q * (len(s) - 1))))])
 
         g = 9.81
         z_end_rel = -max(0.05, float(pierce_depth_m))

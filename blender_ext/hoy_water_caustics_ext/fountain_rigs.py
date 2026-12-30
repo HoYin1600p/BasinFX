@@ -1857,13 +1857,26 @@ def remove_all_impact_contact_rigs() -> dict:
     return totals
 
 from ._fountain_streams import (
-    _attach_physika_surface_breakup_gn as _attach_physika_surface_breakup_gn,
-    _build_persistent_breakup_droplets as _build_persistent_breakup_droplets,
-    _get_or_make_tube_beading_ng as _get_or_make_tube_beading_ng,
-    _make_lathe_mesh as _make_lathe_mesh,
-    _make_tube_object as _make_tube_object,
-    build_fountain_stream_rig as build_fountain_stream_rig,
-    fit_physika_breakup_rig as fit_physika_breakup_rig,
-    remove_fountain_stream_rig as remove_fountain_stream_rig,
-    remove_physika_breakup_rig as remove_physika_breakup_rig,
+    _attach_physika_surface_breakup_gn,
+    _build_persistent_breakup_droplets,
+    _get_or_make_tube_beading_ng,
+    _make_lathe_mesh,
+    _make_tube_object,
+    build_fountain_stream_rig,
+    fit_physika_breakup_rig,
+    remove_fountain_stream_rig,
+    remove_physika_breakup_rig,
 )
+
+__all__ = [
+    "_attach_physika_surface_breakup_gn",
+    "_build_persistent_breakup_droplets",
+    "_get_or_make_tube_beading_ng",
+    "_make_lathe_mesh",
+    "_make_tube_object",
+    "build_fountain_stream_rig",
+    "fit_physika_breakup_rig",
+    "remove_fountain_stream_rig",
+    "remove_physika_breakup_rig",
+]
+
