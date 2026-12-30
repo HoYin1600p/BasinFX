@@ -402,7 +402,7 @@ class HOY_OT_detach_water_caustic_rig(bpy.types.Operator):
     bl_idname = "hoy_water.detach_water_caustic_rig"
     bl_label = "Detach Water Caustic Rig"
     bl_description = "Restore original materials/Light Linking, remove managed gobo, and clean orphans"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     reconcile_only: bpy.props.BoolProperty(
         name="Reconcile Orphans Only",
@@ -439,7 +439,7 @@ class HOY_OT_build_gn_ripple_rig(bpy.types.Operator):
     bl_idname = "hoy_water.build_gn_ripple_rig"
     bl_label = "Build GN Ripple Rig"
     bl_description = "Attach Geometry Nodes Simulation Zone ripple rig to the water object"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -460,7 +460,7 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
     bl_idname = "hoy_water.build_gn_spray_rig"
     bl_label = "Build GN Spray Rig"
     bl_description = "Attach Geometry Nodes ballistic splash-spray emitter driven by baked foam EXR Channel B"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -553,7 +553,7 @@ class HOY_OT_apply_water_preset(bpy.types.Operator):
     bl_idname = "hoy_water.apply_water_preset"
     bl_label = "Apply Preset"
     bl_description = "Populate simulation, emitter, and lookdev settings from the selected preset"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -646,7 +646,7 @@ class HOY_OT_apply_impact_contact_rig(bpy.types.Operator):
     bl_idname = "hoy_water.apply_impact_contact_rig"
     bl_label = "Apply Impact Contact Rig"
     bl_description = "Attach non-destructive impact ripples, craters, animated whitewater foam, and splash crowns"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -719,7 +719,7 @@ class HOY_OT_build_fountain_stream_rig(bpy.types.Operator):
     bl_idname = "hoy_water.build_fountain_stream_rig"
     bl_label = "Build Fountain Stream Rig"
     bl_description = "Build configurable procedural arc jets with traveling beading and ballistic breakup droplets"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -777,7 +777,7 @@ class HOY_OT_fit_physika_breakup_rig(bpy.types.Operator):
     bl_idname = "hoy_water.fit_physika_breakup_rig"
     bl_label = "Fit Physika Breakup Rig"
     bl_description = "Erode Physika liquid mesh, add analytic motion-blur velocity, and fit breakup droplets & landing spots"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -839,7 +839,7 @@ class HOY_OT_clear_fountain_contact_rigs(bpy.types.Operator):
     bl_idname = "hoy_water.clear_fountain_contact_rigs"
     bl_label = "Clear Fountain & Contact Rigs"
     bl_description = "Remove managed impact contact, fountain stream, and Physika breakup helpers"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -871,7 +871,7 @@ class HOY_OT_sync_lighting_preset(bpy.types.Operator):
     bl_idname = "hoy_water.sync_lighting_preset"
     bl_label = "Sync Lighting Preset"
     bl_description = "Synchronize managed caustic rig controls and gobos to the selected lighting preset"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -915,7 +915,7 @@ class HOY_OT_fix_water_normals(bpy.types.Operator):
     bl_idname = "hoy_water.fix_water_normals"
     bl_label = "Fix Water Normals"
     bl_description = "Flip downward-facing open-sheet water mesh components so normals point toward +Z"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
