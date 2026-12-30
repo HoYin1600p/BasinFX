@@ -2,54 +2,55 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 __all__ = [
-    "WaterCausticsError",
-    "ConfigValidationError",
-    "StrictJsonError",
-    "ExrIOError",
-    "OutputDirectoryExistsError",
-    "OutputDirectoryUnsafeError",
-    "OutputDirectoryLockedError",
-    "OutputDirectoryInUseError",
-    "OutputDirectoryRecoveryError",
-    "SolverNumericalError",
-    "BakeCancelledError",
-    "MAX_COURANT",
-    "MAX_SUBSTEPS",
-    "MAX_FRAMES",
-    "MAX_RAIN_EVENTS",
-    "MAX_RAYS_PER_CHUNK",
-    "MAX_DDA_STEPS",
-    "MAX_DDA_ITERS_PER_UNIT",
-    "MAX_SUBSTEPS_PER_UNIT",
-    "VERIFY_FILES_PER_UNIT",
-    "DEFAULT_MAX_DISK_BYTES",
-    "DEFAULT_MAX_RAM_BYTES",
-    "MIN_SUN_ELEVATION_DEG",
     "CAUSTICS_MAX_PEAK_MIN",
     "CAUSTICS_MAX_PEAK_WARN_LOW",
     "CAUSTICS_PEAK_WARN_THRESHOLD",
-    "VALID_MODES",
+    "DEFAULT_MAX_DISK_BYTES",
+    "DEFAULT_MAX_RAM_BYTES",
+    "MAX_COURANT",
+    "MAX_DDA_ITERS_PER_UNIT",
+    "MAX_DDA_STEPS",
+    "MAX_FRAMES",
+    "MAX_RAIN_EVENTS",
+    "MAX_RAYS_PER_CHUNK",
+    "MAX_SUBSTEPS",
+    "MAX_SUBSTEPS_PER_UNIT",
+    "MIN_SUN_ELEVATION_DEG",
     "VALID_BIT_DEPTHS",
     "VALID_COMPRESSIONS",
-    "count_available_spectrum_modes",
-    "sun_dir_from_sky_angles",
-    "sky_angles_from_sun_dir",
-    "InitialSpectrumConfig",
-    "EmitterRainConfig",
+    "VALID_MODES",
+    "VERIFY_FILES_PER_UNIT",
+    "BakeCancelledError",
+    "ConfigValidationError",
     "EmitterJetConfig",
-    "EmitterWakeWaypoint",
+    "EmitterRainConfig",
     "EmitterWakeConfig",
+    "EmitterWakeWaypoint",
+    "ExrIOError",
     "FoamConfig",
+    "InitialSpectrumConfig",
+    "OutputDirectoryExistsError",
+    "OutputDirectoryInUseError",
+    "OutputDirectoryLockedError",
+    "OutputDirectoryRecoveryError",
+    "OutputDirectoryUnsafeError",
     "ResolvedStepping",
     "ResourceEstimate",
     "SimulationConfig",
-    "config_to_dict",
+    "SolverNumericalError",
+    "StrictJsonError",
+    "WaterCausticsError",
     "config_from_dict",
+    "config_to_dict",
+    "count_available_spectrum_modes",
+    "sky_angles_from_sun_dir",
+    "sun_dir_from_sky_angles",
 ]
 
 
@@ -235,12 +236,7 @@ def sun_dir_from_sky_angles(
     return (ux, uy, uz)
 
 
-def sky_angles_from_sun_dir(sun_dir: Sequence[float]) -> tuple[float, float]:
-    """Invert a downward sun travel vector to ``(elevation_deg, rotation_deg)``.
-
-    Returns signed elevation in ``[-90.0, 90.0]`` (so night vectors remain inspectable)
-    and rotation in ``[0.0, 360.0)``.
-    """
+def _normalize_sun_dir_vec(sun_dir: Any) -> tuple[float, float, float]:
     if not isinstance(sun_dir, (tuple, list)) or len(sun_dir) != 3:
         raise ConfigValidationError("sun_dir must be a 3-element tuple/list.")
     sx = _require_float("sun_dir[0]", sun_dir[0], -1e9, 1e9)
@@ -249,7 +245,16 @@ def sky_angles_from_sun_dir(sun_dir: Sequence[float]) -> tuple[float, float]:
     norm = math.sqrt(sx * sx + sy * sy + sz * sz)
     if not math.isfinite(norm) or norm <= 1e-12:
         raise ConfigValidationError("sun_dir must have non-zero finite length.")
-    ux, uy, uz = sx / norm, sy / norm, sz / norm
+    return sx / norm, sy / norm, sz / norm
+
+
+def sky_angles_from_sun_dir(sun_dir: Sequence[float]) -> tuple[float, float]:
+    """Invert a downward sun travel vector to ``(elevation_deg, rotation_deg)``.
+
+    Returns signed elevation in ``[-90.0, 90.0]`` (so night vectors remain inspectable)
+    and rotation in ``[0.0, 360.0)``.
+    """
+    ux, uy, uz = _normalize_sun_dir_vec(sun_dir)
     elev = math.degrees(math.asin(max(-1.0, min(1.0, -uz))))
     if elev == 0.0:
         elev = 0.0
@@ -439,15 +444,7 @@ class SimulationConfig:
         return bool(rain_active or jet_active or wake_active)
 
     def normalized_sun_dir(self) -> tuple[float, float, float]:
-        if not isinstance(self.sun_dir, (tuple, list)) or len(self.sun_dir) != 3:
-            raise ConfigValidationError("sun_dir must be a 3-element tuple/list.")
-        sx = _require_float("sun_dir[0]", self.sun_dir[0], -1e9, 1e9)
-        sy = _require_float("sun_dir[1]", self.sun_dir[1], -1e9, 1e9)
-        sz = _require_float("sun_dir[2]", self.sun_dir[2], -1e9, 1e9)
-        norm = math.sqrt(sx * sx + sy * sy + sz * sz)
-        if not math.isfinite(norm) or norm <= 1e-12:
-            raise ConfigValidationError("sun_dir must have non-zero finite length.")
-        ux, uy, uz = sx / norm, sy / norm, sz / norm
+        ux, uy, uz = _normalize_sun_dir_vec(self.sun_dir)
         if uz >= _MIN_SUN_NEG_Z:
             raise ConfigValidationError(
                 f"Normalized sun_dir z component must be < {_MIN_SUN_NEG_Z} (got {uz:.6f})."

@@ -172,6 +172,18 @@ def _build_camera_cap_and_diffuse_clamp(nt, rgb_sock, peak_node, *, location=(0,
     return sn._sock_by_name_type(mix_cap.outputs, "Result", "RGBA")
 
 
+def _map_rgb_channels(nt, rgb_sock, build_ch_fn, *, sep_loc, comb_loc):
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    sep.location = sep_loc
+    nt.links.new(rgb_sock, sep.inputs["Vector"])
+    comb = nt.nodes.new("ShaderNodeCombineXYZ")
+    comb.location = comb_loc
+    for idx, ch in enumerate(("X", "Y", "Z")):
+        out_sock = build_ch_fn(idx, sep.outputs[ch])
+        nt.links.new(out_sock, comb.inputs[ch])
+    return comb.outputs["Vector"]
+
+
 def _build_diffuse_clamp(nt, rgb_sock, *, location=(0, 0)):
     """Clamp RGB channels <= 1.0 when LightPath Is Diffuse Ray > 0."""
     from . import shader_nodes as sn
@@ -180,23 +192,21 @@ def _build_diffuse_clamp(nt, rgb_sock, *, location=(0, 0)):
     lp = nt.nodes.new("ShaderNodeLightPath")
     lp.location = (x0, y0 + 160)
 
-    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
-    sep.location = (x0, y0)
-    nt.links.new(rgb_sock, sep.inputs["Vector"])
-
-    comb = nt.nodes.new("ShaderNodeCombineXYZ")
-    comb.location = (x0 + 320, y0 - 20)
-    for idx, ch in enumerate(("X", "Y", "Z")):
+    def _clamp_ch(idx: int, ch_sock):
         cl = sn._new_math(nt, "MINIMUM", location=(x0 + 160, y0 + 60 - idx * 80))
         cl.inputs[1].default_value = 1.0
-        nt.links.new(sep.outputs[ch], cl.inputs[0])
-        nt.links.new(cl.outputs["Value"], comb.inputs[ch])
+        nt.links.new(ch_sock, cl.inputs[0])
+        return cl.outputs["Value"]
+
+    comb_sock = _map_rgb_channels(
+        nt, rgb_sock, _clamp_ch, sep_loc=(x0, y0), comb_loc=(x0 + 320, y0 - 20)
+    )
 
     mix_diff = sn._new_mix_rgba(nt, location=(x0 + 480, y0 + 60), clamp_factor=True)
     mix_diff.clamp_result = False
     nt.links.new(lp.outputs["Is Diffuse Ray"], sn._sock_by_name_type(mix_diff.inputs, "Factor", "VALUE"))
     nt.links.new(rgb_sock, sn._sock_by_name_type(mix_diff.inputs, "A", "RGBA"))
-    nt.links.new(comb.outputs["Vector"], sn._sock_by_name_type(mix_diff.inputs, "B", "RGBA"))
+    nt.links.new(comb_sock, sn._sock_by_name_type(mix_diff.inputs, "B", "RGBA"))
     return sn._sock_by_name_type(mix_diff.outputs, "Result", "RGBA")
 
 
@@ -205,23 +215,20 @@ def _build_contrast_power(nt, rgb_sock, contrast_node, *, location=(0, 0)):
     from . import shader_nodes as sn
 
     x0, y0 = location
-    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
-    sep.location = (x0, y0)
-    nt.links.new(rgb_sock, sep.inputs["Vector"])
 
-    comb = nt.nodes.new("ShaderNodeCombineXYZ")
-    comb.location = (x0 + 480, y0)
-    for idx, ch in enumerate(("X", "Y", "Z")):
+    def _pow_ch(idx: int, ch_sock):
         yy = y0 + (1 - idx) * 100
         mx = sn._new_math(nt, "MAXIMUM", location=(x0 + 160, yy))
         mx.inputs[1].default_value = 0.0
-        nt.links.new(sep.outputs[ch], mx.inputs[0])
+        nt.links.new(ch_sock, mx.inputs[0])
         pw = sn._new_math(nt, "POWER", location=(x0 + 320, yy))
         nt.links.new(mx.outputs["Value"], pw.inputs[0])
         nt.links.new(contrast_node.outputs[0], pw.inputs[1])
-        nt.links.new(pw.outputs["Value"], comb.inputs[ch])
+        return pw.outputs["Value"]
 
-    return comb.outputs["Vector"]
+    return _map_rgb_channels(
+        nt, rgb_sock, _pow_ch, sep_loc=(x0, y0), comb_loc=(x0 + 480, y0)
+    )
 
 
 def _get_or_create_splice_node_group(group_name: str, rig_id: str, owner_obj, *, force_new: bool = False):

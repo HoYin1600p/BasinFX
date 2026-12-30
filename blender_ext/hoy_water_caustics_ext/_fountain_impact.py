@@ -370,7 +370,7 @@ def _build_impact_splash_object(
     )
 
     ng, gb, src, dst, sec = _init_managed_droplet_gn_tree(obj_name, "impact_splash")
-    n, lk, na, mop, mr = gb.n, gb.lk, gb.na, gb.mop, gb.mr
+    n, lk, na, mop = gb.n, gb.lk, gb.na, gb.mop
 
     x0, y0, z0 = na("sp_x0"), na("sp_y0"), na("sp_z0")
     vx, vy, vz0 = na("sp_vx"), na("sp_vy"), na("sp_vz0")
@@ -390,19 +390,10 @@ def _build_impact_splash_object(
     lk(vy, vel.inputs["Y"])
     lk(mop("SUBTRACT", vz0, mop("MULTIPLY", 9.81, t_eff)), vel.inputs["Z"])
 
-    guard = mop(
-        "MULTIPLY",
-        mop("MULTIPLY", mop("GREATER_THAN", u_cyc, 0.045), mop("LESS_THAN", u_cyc, 0.955)),
-        mop("GREATER_THAN", pz_rel, -0.015),
+    gb.finish_guarded_droplets(
+        src, dst, pos.outputs["Vector"], vel.outputs["Vector"],
+        mop("MULTIPLY", rad, src.outputs["Droplet Scale"]), u_cyc, pz_rel, -0.015, u_cyc, droplet_mat,
     )
-    final_rad = mop("MULTIPLY", mop("MULTIPLY", rad, src.outputs["Droplet Scale"]), guard)
-    stretch = mr(u_cyc, 0.0, 1.0, 1.85, 1.25, clamp=True)
-    sc = n("ShaderNodeCombineXYZ")
-    lk(final_rad, sc.inputs["X"])
-    lk(final_rad, sc.inputs["Y"])
-    lk(mop("MULTIPLY", final_rad, stretch), sc.inputs["Z"])
-
-    gb.finish_droplet_instances(src, dst, pos.outputs["Vector"], vel.outputs["Vector"], sc.outputs["Vector"], droplet_mat)
 
     mod = ob.modifiers.new("HoY_GN_ImpactSplashes", type="NODES")
     mod.node_group = ng

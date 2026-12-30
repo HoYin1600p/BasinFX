@@ -10,7 +10,7 @@ import uuid
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import OpenImageIO as oiio
@@ -325,6 +325,7 @@ class BaseSequenceSession:
     """Shared state, progress, OPTICS, manifest finalization, and run_all helpers."""
 
     _session_label: str = "Session"
+    _STATE_METHODS: ClassVar[dict[str, str]] = {}
     _config: SimulationConfig
     _stepping: Any
     _resources: Any
@@ -558,17 +559,22 @@ class BaseSequenceSession:
         if self._tx_entered:
             self._tx.close()
 
-    def _dispatch_state_from_map(
-        self,
-        handlers: Mapping[str, Callable[[], bool | None]],
-    ) -> bool | None:
-        handler = handlers.get(self._state)
-        if handler is None:
-            raise ExrIOError(f"Unknown {self._session_label} state: {self._state!r}")
-        return handler()
+    def _pre_swap_check_hook(self) -> Callable[[], None] | None:
+        return None
+
+    def _on_close_cleanup(self) -> None:
+        return None
+
+    def _step_commit(self) -> bool:
+        self._commit_tx_common(pre_swap_check=self._pre_swap_check_hook())
+        self.close()
+        return False
 
     def _dispatch_state(self) -> bool | None:
-        raise NotImplementedError
+        method_name = self._STATE_METHODS.get(self._state)
+        if method_name is None:
+            raise ExrIOError(f"Unknown {self._session_label} state: {self._state!r}")
+        return getattr(self, method_name)()
 
     def step_unit(self) -> bool:
         """Execute one bounded unit of work; returns True while active."""
@@ -597,7 +603,16 @@ class BaseSequenceSession:
             raise
 
     def close(self) -> None:
-        raise NotImplementedError
+        """Idempotently release locks and clean uncommitted stage."""
+        if self._closed:
+            return
+        try:
+            self._close_tx_common()
+        finally:
+            try:
+                self._on_close_cleanup()
+            finally:
+                self._closed = True
 
     def run_all(
         self,

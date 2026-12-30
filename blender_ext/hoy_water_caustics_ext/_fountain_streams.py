@@ -241,13 +241,16 @@ def _sample_breakup_droplet_attrs(arc_specs: list[dict], seed: int, u_start_jitt
             positions.append((0.0, 0.0, 0.0))
             attrs["arc_ox"].append(float(spec.get("ox", 0.0)))
             attrs["arc_oy"].append(float(spec.get("oy", 0.0)))
-            attrs["arc_r0"].append(float(spec["r0"]))
-            attrs["arc_vr"].append(float(spec["vr"]))
-            attrs["arc_z0"].append(float(spec["z0"]))
-            attrs["arc_vz0"].append(float(spec["vz0"]))
-            attrs["arc_t_total"].append(float(spec["t_total"]))
-            attrs["arc_cos"].append(float(spec["ca"]))
-            attrs["arc_sin"].append(float(spec["sa"]))
+            for attr_k, spec_k in (
+                ("arc_r0", "r0"),
+                ("arc_vr", "vr"),
+                ("arc_z0", "z0"),
+                ("arc_vz0", "vz0"),
+                ("arc_t_total", "t_total"),
+                ("arc_cos", "ca"),
+                ("arc_sin", "sa"),
+            ):
+                attrs[attr_k].append(float(spec[spec_k]))
             attrs["u_offset"].append(rng.random())
             attrs["u_start"].append(max(0.0, float(spec["u_start"]) + rng.uniform(-float(u_start_jitter), float(u_start_jitter))))
             attrs["size_seed"].append(rng.uniform(0.45, 1.25))
@@ -327,19 +330,10 @@ def _build_breakup_droplets_ng(
     base_rad = mop("MULTIPLY", mop("MULTIPLY", mop("MULTIPLY", r_prog, sz_seed), bead_boost), src.outputs["Droplet Scale"])
 
     cutoff_z = float(water_z) - abs(float(underwater_cutoff_m))
-    guard = mop(
-        "MULTIPLY",
-        mop("MULTIPLY", mop("GREATER_THAN", u_cyc, 0.045), mop("LESS_THAN", u_cyc, 0.955)),
-        mop("GREATER_THAN", sep_final.outputs["Z"], cutoff_z),
+    gb.finish_guarded_droplets(
+        src, dst, pos_add.outputs["Vector"], vel_vec.outputs["Vector"],
+        base_rad, u_cyc, sep_final.outputs["Z"], cutoff_z, frac_prog, droplet_mat,
     )
-    final_rad = mop("MULTIPLY", base_rad, guard)
-    stretch = mr(frac_prog, 0.0, 1.0, 1.85, 1.25, clamp=True)
-    sc = n("ShaderNodeCombineXYZ")
-    lk(final_rad, sc.inputs["X"])
-    lk(final_rad, sc.inputs["Y"])
-    lk(mop("MULTIPLY", final_rad, stretch), sc.inputs["Z"])
-
-    gb.finish_droplet_instances(src, dst, pos_add.outputs["Vector"], vel_vec.outputs["Vector"], sc.outputs["Vector"], droplet_mat)
     return ng
 
 

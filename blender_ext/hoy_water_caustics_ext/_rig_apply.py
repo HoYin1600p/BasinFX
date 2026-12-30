@@ -383,6 +383,31 @@ def _restore_owned_floor(tx: dict, target_floor, water_obj, rig_id: str, warning
             tx["deferred_floor_releases"].append((target_floor, f_sun))
 
 
+def _bind_or_restore_floor_for_mode(
+    tx: dict,
+    prev_floor,
+    floor_obj,
+    water_obj,
+    rig_id: str,
+    floor_mat,
+    splice_existing: bool,
+    warnings: list[str],
+    *,
+    defer_on_splice: bool,
+) -> bool:
+    if prev_floor is not None and prev_floor is not floor_obj:
+        _restore_owned_floor(tx, prev_floor, water_obj, rig_id, warnings, defer_sun_key=True)
+    if floor_obj is not None and floor_obj.type == "MESH":
+        if splice_existing:
+            _restore_owned_floor(
+                tx, floor_obj, water_obj, rig_id, warnings, defer_sun_key=defer_on_splice
+            )
+        else:
+            warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
+        return True
+    return False
+
+
 def _retire_mode_floor_and_gobos(
     tx: dict,
     *,
@@ -404,13 +429,10 @@ def _retire_mode_floor_and_gobos(
         return
 
     if effective_mode == "GOBO_PLUS_ABSORPTION":
-        if prev_floor is not None and prev_floor is not floor_obj:
-            _restore_owned_floor(tx, prev_floor, water_obj, rig_id, warnings, defer_sun_key=True)
-        if floor_obj is not None and floor_obj.type == "MESH":
-            if splice_existing:
-                _restore_owned_floor(tx, floor_obj, water_obj, rig_id, warnings, defer_sun_key=False)
-            else:
-                warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
+        _bind_or_restore_floor_for_mode(
+            tx, prev_floor, floor_obj, water_obj, rig_id, floor_mat, splice_existing, warnings,
+            defer_on_splice=False,
+        )
         return
 
     # SHADER_PROJECTION
@@ -420,14 +442,10 @@ def _retire_mode_floor_and_gobos(
     for g_old in gobos_old:
         if g_old.get(own_mod.KEY_GOBO_OWNER_OBJ) is water_obj and g_old not in tx["gobos_to_remove"]:
             tx["gobos_to_remove"].append(g_old)
-    if prev_floor is not None and prev_floor is not floor_obj:
-        _restore_owned_floor(tx, prev_floor, water_obj, rig_id, warnings, defer_sun_key=True)
-    if floor_obj is not None and floor_obj.type == "MESH":
-        if splice_existing:
-            _restore_owned_floor(tx, floor_obj, water_obj, rig_id, warnings, defer_sun_key=True)
-        else:
-            warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
-    else:
+    if not _bind_or_restore_floor_for_mode(
+        tx, prev_floor, floor_obj, water_obj, rig_id, floor_mat, splice_existing, warnings,
+        defer_on_splice=True,
+    ):
         warnings.append(
             f"No Floor object set for SHADER_PROJECTION on '{water_obj.name}'; applied water shader only (no floor caustics created)."
         )
