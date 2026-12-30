@@ -581,74 +581,122 @@ def _compute_active_spray_area(
 ) -> float:
     """Compute world-space area of evaluated pre-spray faces overlapping the active spray disk/box.
 
-    Temporarily hides only the spray modifier itself (exclude_mod / managed spray modifiers)
-    so upstream generating modifiers (e.g. Array, Mirror, Solidify) are accounted for accurately.
-    Includes the full area of any overlapping face (including a single giant ocean quad)
-    because GeometryNodeDistributePointsOnFaces distributes over entire selected faces.
+    Evaluates precisely the modifier-stack prefix entering the intended spray modifier by
+    temporarily hiding the spray modifier and every modifier after it. When any prefix modifier
+    has show_render != show_viewport, evaluates both viewport and render-enabled prefix stacks
+    and returns the conservative maximum. Includes the full area of any overlapping face because
+    GeometryNodeDistributePointsOnFaces distributes over entire selected faces.
     """
-    hidden_mods: list[tuple[object, bool]] = []
-    eval_obj = None
-    used_to_mesh = False
+    saved_vis: list[tuple[object, bool]] = []
     try:
-        mods = getattr(target_obj, "modifiers", None)
-        if mods is not None:
-            for mod in mods:
-                is_target_spray = (exclude_mod is not None and mod == exclude_mod) or (
-                    getattr(mod, "type", "") == "NODES"
-                    and own_mod.is_managed_spray_group(getattr(mod, "node_group", None))
+        mods = list(getattr(target_obj, "modifiers", ()))
+        spray_idx: int | None = None
+        for idx, mod in enumerate(mods):
+            is_target_spray = (
+                (exclude_mod is not None and mod == exclude_mod)
+                or (
+                    exclude_mod is not None
+                    and hasattr(mod, "persistent_uid")
+                    and hasattr(exclude_mod, "persistent_uid")
+                    and int(mod.persistent_uid) == int(exclude_mod.persistent_uid)
                 )
-                if is_target_spray and getattr(mod, "show_viewport", False):
-                    hidden_mods.append((mod, True))
-                    mod.show_viewport = False
+            )
+            if is_target_spray:
+                spray_idx = idx
+                break
+        if spray_idx is None and exclude_mod is None:
+            for idx, mod in enumerate(mods):
+                if getattr(mod, "type", "") == "NODES" and own_mod.is_managed_spray_group(
+                    getattr(mod, "node_group", None)
+                ):
+                    spray_idx = idx
+                    break
 
-        if hasattr(bpy.context, "evaluated_depsgraph_get"):
-            if hidden_mods and getattr(bpy.context, "view_layer", None) is not None:
-                bpy.context.view_layer.update()
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-            eval_obj = target_obj.evaluated_get(depsgraph)
-            mesh = eval_obj.to_mesh()
-            used_to_mesh = True
-            mw = eval_obj.matrix_world
-        else:
-            mesh = getattr(target_obj, "data", None)
-            mw = target_obj.matrix_world
+        prefix_mods = mods[:spray_idx] if spray_idx is not None else mods
+        tail_mods = mods[spray_idx:] if spray_idx is not None else []
 
-        if mesh is None or len(mesh.polygons) == 0:
-            return 0.0
-        world_verts = [mw @ v.co for v in mesh.vertices]
-        use_box = float(active_radius_m) > 0.0
-        r = float(active_radius_m)
-        min_x = float(cx) - r
-        max_x = float(cx) + r
-        min_y = float(cy) - r
-        max_y = float(cy) + r
+        for mod in mods:
+            saved_vis.append((mod, bool(getattr(mod, "show_viewport", True))))
 
-        total_area = 0.0
-        for p in mesh.polygons:
-            verts = p.vertices
-            n_v = len(verts)
-            if n_v < 3:
-                continue
-            if use_box:
-                xs = [world_verts[vi].x for vi in verts]
-                ys = [world_verts[vi].y for vi in verts]
-                if max(xs) < min_x or min(xs) > max_x or max(ys) < min_y or min(ys) > max_y:
-                    continue
-            v0 = world_verts[verts[0]]
-            for i in range(1, n_v - 1):
-                e1 = world_verts[verts[i]] - v0
-                e2 = world_verts[verts[i + 1]] - v0
-                total_area += 0.5 * e1.cross(e2).length
-        return total_area
-    finally:
-        if used_to_mesh and eval_obj is not None:
+        def _measure_current_area() -> float:
+            eval_obj = None
+            used_to_mesh = False
             try:
-                eval_obj.to_mesh_clear()
-            except Exception:  # noqa: BLE001
-                pass
-        for mod, prev_vis in hidden_mods:
-            mod.show_viewport = prev_vis
-        if hidden_mods and getattr(bpy.context, "view_layer", None) is not None:
+                if hasattr(bpy.context, "evaluated_depsgraph_get"):
+                    if getattr(bpy.context, "view_layer", None) is not None:
+                        bpy.context.view_layer.update()
+                    depsgraph = bpy.context.evaluated_depsgraph_get()
+                    eval_obj = target_obj.evaluated_get(depsgraph)
+                    mesh = eval_obj.to_mesh()
+                    used_to_mesh = True
+                    mw = eval_obj.matrix_world
+                else:
+                    mesh = getattr(target_obj, "data", None)
+                    mw = target_obj.matrix_world
+
+                if mesh is None or len(mesh.polygons) == 0:
+                    return 0.0
+                world_verts = [mw @ v.co for v in mesh.vertices]
+                use_box = float(active_radius_m) > 0.0
+                r = float(active_radius_m)
+                min_x = float(cx) - r
+                max_x = float(cx) + r
+                min_y = float(cy) - r
+                max_y = float(cy) + r
+
+                total_area = 0.0
+                for p in mesh.polygons:
+                    verts = p.vertices
+                    n_v = len(verts)
+                    if n_v < 3:
+                        continue
+                    if use_box:
+                        xs = [world_verts[vi].x for vi in verts]
+                        ys = [world_verts[vi].y for vi in verts]
+                        if max(xs) < min_x or min(xs) > max_x or max(ys) < min_y or min(ys) > max_y:
+                            continue
+                    v0 = world_verts[verts[0]]
+                    for i in range(1, n_v - 1):
+                        e1 = world_verts[verts[i]] - v0
+                        e2 = world_verts[verts[i + 1]] - v0
+                        total_area += 0.5 * e1.cross(e2).length
+                return total_area
+            finally:
+                if used_to_mesh and eval_obj is not None:
+                    try:
+                        eval_obj.to_mesh_clear()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        # Hide the spray modifier AND every modifier after it in the stack.
+        any_changed = False
+        for mod in tail_mods:
+            if getattr(mod, "show_viewport", False):
+                mod.show_viewport = False
+                any_changed = True
+        area_vp = _measure_current_area()
+
+        # Conservatively evaluate render-enabled prefix if any prefix modifier differs.
+        render_differs = any(
+            bool(getattr(mod, "show_render", False)) != bool(getattr(mod, "show_viewport", False))
+            for mod in prefix_mods
+        )
+        if render_differs:
+            for mod in prefix_mods:
+                r_vis = bool(getattr(mod, "show_render", False))
+                if bool(getattr(mod, "show_viewport", False)) != r_vis:
+                    mod.show_viewport = r_vis
+                    any_changed = True
+            area_render = _measure_current_area()
+            return max(area_vp, area_render)
+        return area_vp
+    finally:
+        restored_any = False
+        for mod, prev_vis in saved_vis:
+            if bool(getattr(mod, "show_viewport", prev_vis)) != prev_vis:
+                mod.show_viewport = prev_vis
+                restored_any = True
+        if restored_any and getattr(bpy.context, "view_layer", None) is not None:
             bpy.context.view_layer.update()
 
 
@@ -744,6 +792,39 @@ def _validate_spray_candidate_budget(
     return est
 
 
+def validate_spray_budget(
+    target_obj,
+    *,
+    cx: float,
+    cy: float,
+    spray_density: float,
+    offshore_fade_end_m: float = 0.0,
+    active_radius_m: float | None = None,
+    fps: float | None = None,
+    max_candidates: int = MAX_SPRAY_CANDIDATES,
+    exclude_mod=None,
+) -> float:
+    """Read-only preflight validating candidate budget before resolving rig ID or loading images."""
+    eff_radius = (
+        max(0.0, float(active_radius_m))
+        if active_radius_m is not None
+        else max(0.0, float(offshore_fade_end_m))
+    )
+    eff_density = float(spray_density)
+    if not math.isfinite(eff_density):
+        raise ValueError(f"Non-finite 'spray_density' value {spray_density!r}.")
+    return _validate_spray_candidate_budget(
+        target_obj,
+        cx=cx,
+        cy=cy,
+        active_radius_m=eff_radius,
+        spray_density=eff_density,
+        fps=fps,
+        max_candidates=max_candidates,
+        exclude_mod=exclude_mod,
+    )
+
+
 def validate_spray_refresh_budget(
     target_obj,
     mod,
@@ -752,16 +833,26 @@ def validate_spray_refresh_budget(
     cy: float,
     offshore_fade_end_m: float = 0.0,
     active_radius_m: float | None = None,
+    spray_density: float | None = None,
     fps: float | None = None,
     max_candidates: int = MAX_SPRAY_CANDIDATES,
 ) -> float:
-    """Read-only preflight validating candidate budget for refreshing an existing spray modifier."""
+    """Read-only preflight validating candidate budget for building or refreshing a spray modifier."""
     eff_radius = (
         max(0.0, float(active_radius_m))
         if active_radius_m is not None
         else max(0.0, float(offshore_fade_end_m))
     )
-    cur_density = _read_spray_modifier_density(mod)
+    if spray_density is not None:
+        cur_density = float(spray_density)
+        if not math.isfinite(cur_density):
+            raise ValueError(f"Non-finite 'spray_density' value {spray_density!r}.")
+    elif mod is not None:
+        cur_density = _read_spray_modifier_density(mod)
+    else:
+        raise ValueError(
+            "validate_spray_refresh_budget requires either mod or an explicit spray_density override."
+        )
     return _validate_spray_candidate_budget(
         target_obj,
         cx=cx,
@@ -1572,6 +1663,7 @@ def build_gn_spray_rig(
         if active_radius_m is not None
         else max(0.0, float(offshore_fade_end_m))
     )
+    mod = resolve_spray_modifier_for_rebuild(target_obj)
     _validate_spray_candidate_budget(
         target_obj,
         cx=cx,
@@ -1580,9 +1672,9 @@ def build_gn_spray_rig(
         spray_density=spray_density,
         fps=fps,
         max_candidates=max_candidates,
+        exclude_mod=mod,
     )
 
-    mod = resolve_spray_modifier_for_rebuild(target_obj)
     ng = _build_spray_node_group(mode, tile_world_xy=tile_world_xy)
     if mod is None:
         mod = target_obj.modifiers.new(GN_SPRAY_MOD_NAME, type="NODES")

@@ -814,8 +814,20 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
             start_frame = int(files["start_frame"])
             num_frames = int(files["num_frames"])
             foam_first = seq_dir / (files["foam_pattern"] % start_frame)
-            # Pre-validate spray ownership before resolving rig IDs or reloading foam images.
-            gn_ripples.resolve_spray_modifier_for_rebuild(target)
+            # Pre-validate spray ownership and candidate budget before resolving rig IDs or reloading foam images.
+            existing_spray_mod = gn_ripples.resolve_spray_modifier_for_rebuild(target)
+            custom_center_xy = _resolve_custom_center_xy(props)
+            cx, cy, _zw = shader_nodes.resolve_domain_center_and_z(
+                target, center_xy=custom_center_xy
+            )
+            gn_ripples.validate_spray_refresh_budget(
+                target,
+                existing_spray_mod,
+                cx=cx,
+                cy=cy,
+                offshore_fade_end_m=float(props.offshore_fade_end_m),
+                spray_density=float(props.spray_density),
+            )
             rig_id, was_dup = own_mod.resolve_water_rig_id(target)
             if was_dup:
                 self.report(
@@ -833,10 +845,6 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
                 owner_obj=target,
             )
 
-            custom_center_xy = _resolve_custom_center_xy(props)
-            cx, cy, _zw = shader_nodes.resolve_domain_center_and_z(
-                target, center_xy=custom_center_xy
-            )
             mod = gn_ripples.build_gn_spray_rig(
                 target,
                 foam_img=foam_img,
@@ -1240,7 +1248,6 @@ class HOY_OT_sync_lighting_preset(bpy.types.Operator):
                 preset=preset_mode,
                 water_obj=props.water_object,
                 sun_obj=props.sun_object,
-                ior=float(props.ior),
                 day_strength=float(props.caustic_strength),
                 golden_strength=float(props.caustic_strength),
                 golden_mix=eff_mix_arg,

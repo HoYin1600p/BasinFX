@@ -603,6 +603,110 @@ with warnings.catch_warnings(record=True) as caught:
     props.water_shader_style = "GLASS"
     results["over_budget_apply_no_mutation_ok"] = True
 
+    # 15. sync_lighting_preset preserves stored primary & secondary IOR shifts when props.ior differs.
+    ior_pri_dir = out_root / "ior_pri_seq"
+    ior_sec_dir = out_root / "ior_sec_seq"
+    ior_water = _make_plane("IorWater", size=4.0, loc=(0.0, 0.0, 0.0), subdiv=1)
+    ior_floor = _make_plane("IorFloor", size=6.0, loc=(0.0, 0.0, -1.4), subdiv=1)
+    ior_floor_mat = _make_principled_mat("IorOrigFloor", (0.65, 0.6, 0.5, 1.0), 0.5)
+    ior_floor.data.materials.append(ior_floor_mat)
+
+    props.water_object = ior_water
+    props.floor_object = ior_floor
+    props.sun_object = sun
+    props.use_custom_center_xy = False
+    props.caustics_max_peak = 0.0
+    props.grazing_blur_scale = False
+    props.foam_enabled = False
+    props.secondary_output_dir = ""
+
+    props.ior = 1.333
+    props.sun_dir = (0.25, -0.15, -0.956)
+    props.output_dir = str(ior_pri_dir)
+    props.overwrite = True
+    assert bpy.ops.hoy_water.bake_sequence() == {"FINISHED"}
+    ior_pri_manifest_path = Path(props.last_manifest_path)
+
+    props.ior = 1.52
+    props.sun_dir = (0.68, -0.22, -0.699)
+    props.output_dir = str(ior_sec_dir)
+    props.overwrite = True
+    assert bpy.ops.hoy_water.bake_sequence() == {"FINISHED"}
+    ior_sec_manifest_path = Path(props.last_manifest_path)
+    ior_sec_manifest = json.loads(ior_sec_manifest_path.read_text(encoding="utf-8"))
+
+    props.output_dir = str(ior_pri_dir)
+    props.last_manifest_path = str(ior_pri_manifest_path)
+    props.last_generation_id = str(json.loads(ior_pri_manifest_path.read_text(encoding="utf-8"))["generation_id"])
+    props.secondary_output_dir = str(ior_sec_dir)
+    props.projection_mode = "SHADER_PROJECTION"
+    props.splice_into_existing_material = True
+    props.ior = 1.333
+    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+
+    ior_rig_id = str(ior_water["hoy_water_rig_id"])
+    ior_ng = _find_splice_ng(ior_rig_id, absorb_only=False)
+    assert ior_ng is not None
+    assert abs(float(ior_ng["hoy_water_ior"]) - 1.333) < 1e-5
+    assert abs(float(ior_ng["hoy_water_secondary_ior"]) - 1.52) < 1e-5
+
+    import bl_ext.user_default.hoy_water_caustics_ext.shader_nodes as sn_mod
+    from mathutils import Vector
+
+    def _expected_shift_xy(dir_xyz, eff_ior):
+        dv = sn_mod._clamp_low_sun_dir(Vector((float(dir_xyz[0]), float(dir_xyz[1]), float(dir_xyz[2]))))
+        t0 = sn_mod._refract_sun_dir_snell(dv, eff_ior)
+        inv_neg_tz = 1.0 / max(-t0.z, 1e-5)
+        return float(t0.x * inv_neg_tz), float(t0.y * inv_neg_tz)
+
+    active_sun_dir = (sun.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    sec_dir_stored = tuple(float(x) for x in ior_sec_manifest["config"]["sun_dir"])
+    exp_sh1_x, exp_sh1_y = _expected_shift_xy(active_sun_dir, 1.333)
+    exp_sh2_x, exp_sh2_y = _expected_shift_xy(sec_dir_stored, 1.52)
+    wrong_sh1_x, wrong_sh1_y = _expected_shift_xy(active_sun_dir, 1.85)
+    wrong_sh2_x, wrong_sh2_y = _expected_shift_xy(sec_dir_stored, 1.85)
+    assert abs(exp_sh1_x - wrong_sh1_x) > 1e-3 or abs(exp_sh1_y - wrong_sh1_y) > 1e-3
+    assert abs(exp_sh2_x - wrong_sh2_x) > 1e-3 or abs(exp_sh2_y - wrong_sh2_y) > 1e-3
+
+    # Mutate props.ior away from both stored manifest IORs and sync.
+    props.ior = 1.85
+    props.lighting_preset_mode = "DAY"
+    assert bpy.ops.hoy_water.sync_lighting_preset() == {"FINISHED"}
+    got_sh1_x = float(ior_ng.nodes["HoY_Caustic_Shift_X"].outputs[0].default_value)
+    got_sh1_y = float(ior_ng.nodes["HoY_Caustic_Shift_Y"].outputs[0].default_value)
+    got_sh2_x = float(ior_ng.nodes["HoY_Caustic_Shift2_X"].outputs[0].default_value)
+    got_sh2_y = float(ior_ng.nodes["HoY_Caustic_Shift2_Y"].outputs[0].default_value)
+    assert abs(got_sh1_x - exp_sh1_x) < 1e-5 and abs(got_sh1_y - exp_sh1_y) < 1e-5, (
+        f"Primary shift mismatch: got=({got_sh1_x}, {got_sh1_y}), exp=({exp_sh1_x}, {exp_sh1_y})"
+    )
+    assert abs(got_sh2_x - exp_sh2_x) < 1e-5 and abs(got_sh2_y - exp_sh2_y) < 1e-5, (
+        f"Secondary shift mismatch: got=({got_sh2_x}, {got_sh2_y}), exp=({exp_sh2_x}, {exp_sh2_y})"
+    )
+
+    assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
+    props.ior = 1.333
+    props.secondary_output_dir = ""
+    props.water_object = water
+    props.floor_object = floor
+    props.splice_into_existing_material = False
+    results["sync_preserves_stored_iors_ok"] = True
+
+    # 16. Over-budget standalone build_gn_spray_rig fails BEFORE assigning rig ID or loading foam image.
+    ob_fresh_spray = _make_plane("OverBudgetFreshSpray", size=400.0, loc=(0.0, 0.0, 0.0), subdiv=1)
+    props.water_object = ob_fresh_spray
+    props.output_dir = str(out_root / "centered_seq")
+    props.last_manifest_path = str(centered_manifest_path)
+    props.last_generation_id = centered_gen_id
+    props.use_custom_center_xy = False
+    props.offshore_fade_end_m = 0.0
+    prev_imgs = set(bpy.data.images)
+    _expect_op_error(bpy.ops.hoy_water.build_gn_spray_rig, "GN spray candidate budget exceeded")
+    assert "hoy_water_rig_id" not in ob_fresh_spray
+    assert not any(m.type == "NODES" for m in ob_fresh_spray.modifiers)
+    assert set(bpy.data.images) == prev_imgs
+    props.water_object = water
+    results["over_budget_spray_no_mutation_ok"] = True
+
     use_nodes_warns = [str(w.message) for w in caught if "use_nodes" in str(w.message)]
     assert not use_nodes_warns, f"Caught use_nodes deprecation warnings: {use_nodes_warns}"
     results["zero_use_nodes_warnings"] = True

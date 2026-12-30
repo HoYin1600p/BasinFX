@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
 import math
 import os
 import stat
@@ -25,7 +27,6 @@ from ._manifest import (
     SURFACE_HEIGHT_FILENAME,
     build_frame_stats_entry,
     build_manifest,
-    compute_file_sha256,
     derive_canonical_sequence_files,
     dumps_strict_json,
     loads_strict_json,
@@ -1366,7 +1367,13 @@ class RelightSession:
                 f"Relight source directory is missing manifest.json: {src_canonical}"
             )
         src_manifest = read_and_validate_manifest_file(manifest_path)
-        self._src_manifest = src_manifest
+        self._src_manifest: dict[str, Any] = copy.deepcopy(src_manifest)
+        self._src_manifest_canonical: str = json.dumps(
+            self._src_manifest,
+            sort_keys=True,
+            allow_nan=False,
+            ensure_ascii=False,
+        )
         self._src_gen_id: str = str(src_manifest["generation_id"])
         src_files = src_manifest["files"]
         src_cfg = config_from_dict(src_manifest["config"])
@@ -1619,6 +1626,16 @@ class RelightSession:
             raise OutputDirectoryUnsafeError(
                 f"Relight source generation_id changed: expected {self._src_gen_id!r}, "
                 f"got {cur_manifest['generation_id']!r}"
+            )
+        cur_canonical = json.dumps(
+            cur_manifest,
+            sort_keys=True,
+            allow_nan=False,
+            ensure_ascii=False,
+        )
+        if cur_canonical != self._src_manifest_canonical:
+            raise OutputDirectoryUnsafeError(
+                f"Relight source manifest contents changed during relight: {manifest_path}"
             )
         sig_after = self._manifest_stat_sig(manifest_path)
         if sig_after != sig_before:

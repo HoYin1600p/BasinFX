@@ -620,8 +620,8 @@ def _build_contrast_power(nt, rgb_sock, contrast_node, *, location=(0, 0)):
     return comb.outputs["Vector"]
 
 
-def _get_or_create_splice_node_group(group_name: str, rig_id: str, owner_obj):
-    existing = bpy.data.node_groups.get(group_name)
+def _get_or_create_splice_node_group(group_name: str, rig_id: str, owner_obj, *, force_new: bool = False):
+    existing = None if force_new else bpy.data.node_groups.get(group_name)
     if (
         existing is not None
         and getattr(existing, "type", "") == "SHADER"
@@ -691,11 +691,12 @@ def build_caustic_splice_node_group(
     tile_world_xy: bool = False,
     offshore_fade_start_m: float = 0.0,
     offshore_fade_end_m: float = 0.0,
+    force_new: bool = False,
 ):
     """Build or update a reusable ShaderNodeTree splicing Beer-Lambert + HDR caustics."""
     from . import shader_nodes as sn
 
-    ng = _get_or_create_splice_node_group(group_name, rig_id, owner_obj)
+    ng = _get_or_create_splice_node_group(group_name, rig_id, owner_obj, force_new=force_new)
     _ensure_splice_interface(ng)
     ng.nodes.clear()
 
@@ -1731,6 +1732,44 @@ def build_spliced_water_material(
     return mat
 
 
+def _resolve_slot_original_material(obj, slot_idx: int, mat, rig_id: str):
+    """Resolve canonical original material for (obj, slot_idx), unwrapping rig-owned copies.
+
+    Only uses KEY_FLOOR_ORIG_MAT when slot_idx strictly matches KEY_FLOOR_ORIG_SLOT_IDX.
+    Unwraps KEY_MAT_ISOLATED_COPY via hoy_water_recv_s*_orig_mat for matching rig_id and slot_idx.
+    """
+    if obj is None:
+        return mat
+    if (
+        rig_id
+        and str(own_mod._get_prop(obj, own_mod.KEY_FLOOR_RIG_ID, "")) == str(rig_id)
+        and int(slot_idx) == int(own_mod._get_prop(obj, own_mod.KEY_FLOOR_ORIG_SLOT_IDX, -1))
+    ):
+        f_orig = own_mod._get_prop(obj, own_mod.KEY_FLOOR_ORIG_MAT)
+        if f_orig is not None and own_mod._is_valid_datablock(f_orig):
+            return f_orig
+    if mat is None or not own_mod._is_valid_datablock(mat):
+        return None
+    if (
+        rig_id
+        and bool(own_mod._get_prop(mat, own_mod.KEY_MAT_ISOLATED_COPY))
+        and str(own_mod._get_prop(mat, own_mod.KEY_WATER_RIG_ID, "")) == str(rig_id)
+    ):
+        rec_cnt = int(own_mod._get_prop(obj, own_mod.KEY_RECV_SLOT_COUNT, 0) or 0)
+        for ri in range(rec_cnt):
+            p = f"hoy_water_recv_s{ri}_"
+            if (
+                int(own_mod._get_prop(obj, f"{p}idx", -1)) == int(slot_idx)
+                and own_mod._get_prop(obj, f"{p}copied_mat") is mat
+                and str(own_mod._get_prop(obj, f"{p}rig_id", "")) == str(rig_id)
+            ):
+                orig = own_mod._get_prop(obj, f"{p}orig_mat")
+                if orig is not None and own_mod._is_valid_datablock(orig):
+                    return orig
+                break
+    return mat
+
+
 def _plan_receiver_assignments(
     *,
     water_obj,
@@ -1789,25 +1828,25 @@ def _plan_receiver_assignments(
     # Detect which shader_projection_enabled variant each material needs on spliced objects.
     mat_roles: dict = {}
     if splice_floor and floor_obj is not None and getattr(floor_obj, "type", None) == "MESH":
-        # Remember: caller calls restore_floor_binding before discovering floor's real material
-        # if it was previously replaced! Here we inspect the canonical source material.
-        f_orig = (
-            floor_obj.get(own_mod.KEY_FLOOR_ORIG_MAT)
-            if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id
-            else floor_obj.active_material
-        )
-        if f_orig is not None:
-            mat_roles.setdefault(f_orig, set()).add(bool(floor_shader_projection))
+        if len(floor_obj.material_slots) > 0:
+            f_slot_idx = max(
+                0,
+                min(int(getattr(floor_obj, "active_material_index", 0)), len(floor_obj.material_slots) - 1),
+            )
+            f_orig = _resolve_slot_original_material(
+                floor_obj, f_slot_idx, floor_obj.material_slots[f_slot_idx].material, rig_id
+            )
+            if f_orig is not None:
+                mat_roles.setdefault(f_orig, set()).add(bool(floor_shader_projection))
 
     for obj in prop_objs:
-        for slot in getattr(obj, "material_slots", ()):
+        for s_idx, slot in enumerate(getattr(obj, "material_slots", ())):
             m = slot.material
             if m is None:
                 continue
-            # If slot holds an isolated copy owned by this rig, discover its original for role check.
-            if bool(m.get(own_mod.KEY_MAT_ISOLATED_COPY)) and str(m.get(own_mod.KEY_WATER_RIG_ID, "")) == str(rig_id):
-                continue
-            mat_roles.setdefault(m, set()).add(True)
+            orig_m = _resolve_slot_original_material(obj, s_idx, m, rig_id)
+            if orig_m is not None:
+                mat_roles.setdefault(orig_m, set()).add(True)
 
     for m in explicit_mats:
         mat_roles.setdefault(m, set()).add(True)
@@ -1836,10 +1875,8 @@ def _plan_receiver_assignments(
     if splice_floor and floor_obj is not None and getattr(floor_obj, "type", None) == "MESH":
         slot_idx = max(0, min(int(getattr(floor_obj, "active_material_index", 0)), max(0, len(floor_obj.material_slots) - 1)))
         if len(floor_obj.material_slots) > 0:
-            raw_mat = (
-                floor_obj.get(own_mod.KEY_FLOOR_ORIG_MAT)
-                if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id
-                else floor_obj.material_slots[slot_idx].material
+            raw_mat = _resolve_slot_original_material(
+                floor_obj, slot_idx, floor_obj.material_slots[slot_idx].material, rig_id
             )
             if raw_mat is not None:
                 roles = mat_roles.get(raw_mat, {bool(floor_shader_projection)})
@@ -1883,15 +1920,9 @@ def _plan_receiver_assignments(
             m = slot.material
             if m is None:
                 continue
-            # If this slot already has our own isolated copy, resolve the original recorded material.
-            orig_for_slot = m
-            if bool(m.get(own_mod.KEY_MAT_ISOLATED_COPY)) and str(m.get(own_mod.KEY_WATER_RIG_ID, "")) == str(rig_id):
-                rec_cnt = int(obj.get(own_mod.KEY_RECV_SLOT_COUNT, 0))
-                for ri in range(rec_cnt):
-                    p = f"hoy_water_recv_s{ri}_"
-                    if int(obj.get(f"{p}idx", -1)) == s_idx and obj.get(f"{p}copied_mat") is m:
-                        orig_for_slot = obj.get(f"{p}orig_mat") or m
-                        break
+            orig_for_slot = _resolve_slot_original_material(obj, s_idx, m, rig_id)
+            if orig_for_slot is None:
+                continue
 
             roles = mat_roles.get(orig_for_slot, {True})
             needs_iso = (

@@ -141,7 +141,7 @@ def persist_gobo_build_descriptor(
         "is_loop": bool(is_loop),
         "caustic_strength": float(caustic_strength),
         "caustic_golden_mix": float(caustic_golden_mix),
-        "caustic_camera_max_peak": float(caustic_camera_max_peak),
+        "caustic_camera_max_peak": max(0.0, float(caustic_camera_max_peak)),
         "tile_world_xy": bool(tile_world_xy),
         "offshore_fade_start_m": float(offshore_fade_start_m),
         "offshore_fade_end_m": float(offshore_fade_end_m),
@@ -481,22 +481,46 @@ def sync_caustic_lighting_controls(
             prev_sun = gobo_obj.get(own_mod.KEY_GOBO_SUN_OBJ)
             g_sun = sun_obj if sun_obj is not None else prev_sun
 
-            # Check whether sun direction changed on a live gobo rig (needs full atomic rebuild!).
+            # Check whether sun direction OR sun object itself changed on a live gobo rig (needs full atomic rebuild!).
             rebuilt = False
             rebuild_failed = False
-            if raw_dir is not None and eff_preset != "NIGHT" and KEY_GOBO_BUILD_DESC in gobo_obj:
+            sun_changed = (sun_obj is not None and not _is_same_id(prev_sun, sun_obj))
+            if eff_preset != "NIGHT" and KEY_GOBO_BUILD_DESC in gobo_obj:
                 prev_sd_raw = gobo_obj.get(KEY_GOBO_SUN_DIR)
-                new_sd_clamped = sn._clamp_low_sun_dir(raw_dir)
+                if raw_dir is not None:
+                    new_sd_clamped = sn._clamp_low_sun_dir(raw_dir)
+                elif prev_sd_raw is not None and len(prev_sd_raw) == 3:
+                    new_sd_clamped = sn._clamp_low_sun_dir(
+                        Vector((float(prev_sd_raw[0]), float(prev_sd_raw[1]), float(prev_sd_raw[2])))
+                    )
+                else:
+                    new_sd_clamped = None
                 changed_dir = True
-                if prev_sd_raw is not None and len(prev_sd_raw) == 3:
+                if new_sd_clamped is not None and prev_sd_raw is not None and len(prev_sd_raw) == 3:
                     prev_sd = Vector((float(prev_sd_raw[0]), float(prev_sd_raw[1]), float(prev_sd_raw[2])))
                     if prev_sd.length > 1e-8 and (prev_sd.normalized() - new_sd_clamped).length <= 1e-5:
                         changed_dir = False
-                if changed_dir:
+                if (changed_dir or sun_changed) and new_sd_clamped is not None:
                     img1, img2 = _find_gobo_images(gobo_obj)
-                    if img1 is not None:
+                    if img1 is None:
+                        rebuild_failed = True
+                        msg = (
+                            f"Failed atomic gobo rebuild on '{gobo_obj.name}': "
+                            "required primary caustics image is missing or unrecoverable."
+                        )
+                        warnings.append(msg)
+                        failed_rebuilds.append(msg)
+                    else:
+                        gobo_snap = sn._snapshot_gobo_state(gobo_obj, scene)
+                        old_data_list: list = []
+                        new_light_data = None
                         try:
                             desc = json.loads(str(gobo_obj[KEY_GOBO_BUILD_DESC]))
+                            eff_peak_rebuild = (
+                                max(0.0, float(camera_max_peak))
+                                if camera_max_peak is not None
+                                else max(0.0, float(desc.get("caustic_camera_max_peak", 0.0)))
+                            )
                             sn.build_or_update_gobo_light(
                                 scene,
                                 w_obj,
@@ -521,17 +545,14 @@ def sync_caustic_lighting_controls(
                                 is_loop=desc["is_loop"],
                                 caustic_strength=eff_strength,
                                 caustic_golden_mix=eff_mix,
-                                caustic_camera_max_peak=(
-                                    float(camera_max_peak)
-                                    if camera_max_peak is not None
-                                    else float(desc.get("caustic_camera_max_peak", 0.0))
-                                ),
+                                caustic_camera_max_peak=eff_peak_rebuild,
                                 tile_world_xy=bool(desc.get("tile_world_xy", False)),
                                 offshore_fade_start_m=float(desc.get("offshore_fade_start_m", 0.0)),
                                 offshore_fade_end_m=float(desc.get("offshore_fade_end_m", 0.0)),
+                                old_data_out=old_data_list,
                             )
-                            rebuilt = True
-                            if sun_obj is not None and not _is_same_id(prev_sun, sun_obj):
+                            new_light_data = getattr(gobo_obj, "data", None)
+                            if sun_changed:
                                 warnings.extend(
                                     reassign_rig_sun(
                                         w_obj,
@@ -542,11 +563,37 @@ def sync_caustic_lighting_controls(
                                         old_sun_obj=prev_sun,
                                     )
                                 )
+                            rebuilt = True
                         except Exception as exc:  # noqa: BLE001
+                            if gobo_snap is not None:
+                                sn._restore_gobo_state(gobo_obj, gobo_snap, scene)
+                            if (
+                                new_light_data is not None
+                                and new_light_data is not (gobo_snap["data"] if gobo_snap else None)
+                            ):
+                                try:
+                                    if new_light_data.users == 0:
+                                        bpy.data.lights.remove(new_light_data)
+                                except ReferenceError:
+                                    pass
                             rebuild_failed = True
                             msg = f"Failed atomic gobo rebuild on '{gobo_obj.name}': {exc}"
                             warnings.append(msg)
                             failed_rebuilds.append(msg)
+                        else:
+                            # Commit: retire old managed light datablock only after reassign_rig_sun succeeded.
+                            cur_data = getattr(gobo_obj, "data", None)
+                            for old_ld, old_rid in old_data_list:
+                                if (
+                                    old_ld is not None
+                                    and old_ld is not cur_data
+                                    and old_ld.get(sn._KEY_MAT_RIG_ID) == old_rid
+                                ):
+                                    try:
+                                        if old_ld.users == 0:
+                                            bpy.data.lights.remove(old_ld)
+                                    except ReferenceError:
+                                        pass
 
             if rebuild_failed:
                 rig_failed = True

@@ -1059,5 +1059,98 @@ class TestRound1CoreCliRegressions(unittest.TestCase):
                         tampered = True
 
 
+class TestRound3CoreRegressions(unittest.TestCase):
+    def test_relight_rejects_same_generation_manifest_edit_mid_run(self) -> None:
+        cfg = SimulationConfig(
+            resolution=16,
+            num_frames=3,
+            warmup_frames=0,
+            rays_per_cell_axis=1,
+            dispersion=False,
+            depth_m=1.4,
+            ior=1.333,
+            initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+            rain=EmitterRainConfig(enabled=False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src = tdir / "src"
+            bake_sequence_to_dir(cfg, src)
+
+            bathy_p = tdir / "bathy.exr"
+            write_exr(bathy_p, np.full((16, 16), 1.2, dtype=np.float32))
+            src_b = tdir / "src_b"
+            m_b = bake_sequence_to_dir(cfg, src_b, bathymetry_path=bathy_p)
+            orig_bathy_sha = str(m_b["files"]["bathymetry_sha256"])
+            flipped_sha = ("0" if orig_bathy_sha[0] != "0" else "1") + orig_bathy_sha[1:]
+
+            def _edit_depth(data: dict[str, object]) -> None:
+                cfg_d = data["config"]
+                assert isinstance(cfg_d, dict)
+                cfg_d["depth_m"] = 2.0
+
+            def _edit_ior(data: dict[str, object]) -> None:
+                cfg_d = data["config"]
+                assert isinstance(cfg_d, dict)
+                cfg_d["ior"] = 1.5
+
+            def _edit_bathy_sha(data: dict[str, object]) -> None:
+                files_d = data["files"]
+                assert isinstance(files_d, dict)
+                files_d["bathymetry_sha256"] = flipped_sha
+
+            def _edit_depth_int_type(data: dict[str, object]) -> None:
+                cfg_d = data["config"]
+                assert isinstance(cfg_d, dict)
+                cfg_d["depth_m"] = 2
+
+            # Case 1-2: planar source edits to depth_m and ior with unchanged generation_id
+            # Case 3: bathymetry source edit to files.bathymetry_sha256 with unchanged generation_id
+            # Case 4: type change (float 2.0 -> int 2) with unchanged generation_id
+            src_int = tdir / "src_int"
+            bake_sequence_to_dir(replace(cfg, depth_m=2.0), src_int)
+            cases = [
+                ("depth_m", src, None, _edit_depth),
+                ("ior", src, None, _edit_ior),
+                ("bathymetry_sha256", src_b, bathy_p, _edit_bathy_sha),
+                ("depth_m_type", src_int, None, _edit_depth_int_type),
+            ]
+            for label, base_dir, bathy, mutator in cases:
+                tamper_dir = tdir / f"tamper_{label}"
+                shutil.copytree(base_dir, tamper_dir)
+                out_dir = tdir / f"out_{label}"
+                mp = tamper_dir / "manifest.json"
+                orig_gen = json.loads(mp.read_text(encoding="utf-8"))["generation_id"]
+                sess = RelightSession(tamper_dir, out_dir, bathymetry_path=bathy)
+                tampered = False
+                with self.assertRaises(OutputDirectoryUnsafeError, msg=label):
+                    while sess.step_unit():
+                        if not tampered and sess.state == "READ" and sess._frame_offset == 1:
+                            data = json.loads(mp.read_text(encoding="utf-8"))
+                            mutator(data)
+                            self.assertEqual(data["generation_id"], orig_gen)
+                            mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                            tampered = True
+                self.assertTrue(tampered, label)
+                self.assertFalse(out_dir.exists(), label)
+
+            # Also verify FINALIZE catches a same-generation edit even if the READ lstat fast path is skipped.
+            tamper_fin = tdir / "tamper_finalize"
+            shutil.copytree(src, tamper_fin)
+            out_fin = tdir / "out_finalize"
+            mp_fin = tamper_fin / "manifest.json"
+            sess_fin = RelightSession(tamper_fin, out_fin)
+            tampered_fin = False
+            with self.assertRaises(OutputDirectoryUnsafeError):
+                while sess_fin.step_unit():
+                    if not tampered_fin and sess_fin.state == "FINALIZE":
+                        data = json.loads(mp_fin.read_text(encoding="utf-8"))
+                        _edit_ior(data)
+                        mp_fin.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                        tampered_fin = True
+            self.assertTrue(tampered_fin)
+            self.assertFalse(out_fin.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
