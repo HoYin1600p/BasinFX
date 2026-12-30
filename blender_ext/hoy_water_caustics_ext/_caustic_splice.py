@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections import deque
+import logging
 import math
+from collections import deque
 
 import bpy
 from mathutils import Vector
 
 from . import _rig_ownership as own_mod
+
+_log = logging.getLogger(__name__)
 
 _BSDF_TYPES = (
     "BSDF_PRINCIPLED",
@@ -122,10 +125,13 @@ def resolve_domain_center_and_z(
         if mods is not None:
             for mod in mods:
                 ng = getattr(mod, "node_group", None)
-                if getattr(mod, "type", "") == "NODES" and sn._is_managed_or_legacy_gn_group(ng):
-                    if getattr(mod, "show_viewport", False):
-                        hidden_mods.append((mod, True))
-                        mod.show_viewport = False
+                if (
+                    getattr(mod, "type", "") == "NODES"
+                    and sn._is_managed_or_legacy_gn_group(ng)
+                    and getattr(mod, "show_viewport", False)
+                ):
+                    hidden_mods.append((mod, True))
+                    mod.show_viewport = False
 
         if hidden_mods or depsgraph is None:
             if getattr(bpy.context, "view_layer", None) is not None:
@@ -148,8 +154,12 @@ def resolve_domain_center_and_z(
                     return cx, cy, float(hit_loc.z)
         finally:
             eval_obj.to_mesh_clear()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _log.debug(
+            "Vertical ray cast failed for '%s': %s",
+            getattr(water_obj, "name", ""),
+            exc,
+        )
     finally:
         for mod, prev_vis in hidden_mods:
             mod.show_viewport = prev_vis
@@ -404,9 +414,7 @@ def _is_splice_group_node(node, *, rig_id: str | None = None) -> bool:
         return False
     if not bool(node.get(_SPLICE_NODE_PROP)):
         return False
-    if rig_id is not None and str(node.get(own_mod.KEY_WATER_RIG_ID, "")) != str(rig_id):
-        return False
-    return True
+    return not (rig_id is not None and str(node.get(own_mod.KEY_WATER_RIG_ID, "")) != str(rig_id))
 
 
 def _bsdf_color_socket_name(node) -> str | None:
@@ -476,9 +484,12 @@ def find_active_surface_bsdf_targets(nt) -> list[tuple[object, object]]:
             inp = node.inputs[0] if node.inputs else None
             if inp is not None:
                 for lk in inp.links:
-                    if not getattr(lk, "is_muted", False) and getattr(lk, "is_valid", True) is not False:
-                        if lk.from_node not in visited:
-                            stack.append(lk.from_node)
+                    if (
+                        not getattr(lk, "is_muted", False)
+                        and getattr(lk, "is_valid", True) is not False
+                        and lk.from_node not in visited
+                    ):
+                        stack.append(lk.from_node)
             continue
 
         for lk in _active_upstream_links(node):
@@ -1281,11 +1292,18 @@ def unsplice_caustics_from_material(
         groups_to_remove.append(node)
 
     if not groups_to_remove:
-        if rig_id is not None and str(mat.get(own_mod.KEY_MAT_SPLICE_RIG_ID, "")) == str(rig_id):
-            if not check_owner or owner_obj is None or mat.get(own_mod.KEY_MAT_SPLICE_OWNER) in (None, owner_obj):
-                for k in (own_mod.KEY_MAT_SPLICE_RIG_ID, own_mod.KEY_MAT_SPLICE_OWNER):
-                    if k in mat:
-                        del mat[k]
+        if (
+            rig_id is not None
+            and str(mat.get(own_mod.KEY_MAT_SPLICE_RIG_ID, "")) == str(rig_id)
+            and (
+                not check_owner
+                or owner_obj is None
+                or mat.get(own_mod.KEY_MAT_SPLICE_OWNER) in (None, owner_obj)
+            )
+        ):
+            for k in (own_mod.KEY_MAT_SPLICE_RIG_ID, own_mod.KEY_MAT_SPLICE_OWNER):
+                if k in mat:
+                    del mat[k]
         return False, warnings
 
     removed_any = False
@@ -1837,17 +1855,21 @@ def _plan_receiver_assignments(
 
     # Detect which shader_projection_enabled variant each material needs on spliced objects.
     mat_roles: dict = {}
-    if splice_floor and floor_obj is not None and getattr(floor_obj, "type", None) == "MESH":
-        if len(floor_obj.material_slots) > 0:
-            f_slot_idx = max(
-                0,
-                min(int(getattr(floor_obj, "active_material_index", 0)), len(floor_obj.material_slots) - 1),
-            )
-            f_orig = _resolve_slot_original_material(
-                floor_obj, f_slot_idx, floor_obj.material_slots[f_slot_idx].material, rig_id
-            )
-            if f_orig is not None:
-                mat_roles.setdefault(f_orig, set()).add(bool(floor_shader_projection))
+    if (
+        splice_floor
+        and floor_obj is not None
+        and getattr(floor_obj, "type", None) == "MESH"
+        and len(floor_obj.material_slots) > 0
+    ):
+        f_slot_idx = max(
+            0,
+            min(int(getattr(floor_obj, "active_material_index", 0)), len(floor_obj.material_slots) - 1),
+        )
+        f_orig = _resolve_slot_original_material(
+            floor_obj, f_slot_idx, floor_obj.material_slots[f_slot_idx].material, rig_id
+        )
+        if f_orig is not None:
+            mat_roles.setdefault(f_orig, set()).add(bool(floor_shader_projection))
 
     for obj in prop_objs:
         for s_idx, slot in enumerate(getattr(obj, "material_slots", ())):

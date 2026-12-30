@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import math
 import os
-from pathlib import Path
-import subprocess
-import sys
+import subprocess  # nosec B404
 import tempfile
 import unittest
+from pathlib import Path
 
 BLENDER_EXE = Path(r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe")
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -2482,12 +2480,13 @@ class TestV020ShaderSplice(unittest.TestCase):
             tf.write(_blender_script())
             script_path = Path(tf.name)
         try:
-            proc = subprocess.run(
+            proc = subprocess.run(  # nosec B603
                 [str(BLENDER_EXE), "--background", "--factory-startup", "--python-exit-code", "1", "--python", str(script_path)],
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=300,
+                check=False,
             )
             if proc.returncode != 0 or "V020_SHADER_SPLICE_RESULTS:" not in proc.stdout:
                 self.fail(

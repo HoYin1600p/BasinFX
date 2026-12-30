@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 
 import bpy
@@ -10,6 +11,8 @@ from mathutils import Vector
 
 from . import _core_bridge
 from . import _rig_ownership as own_mod
+
+_log = logging.getLogger(__name__)
 
 KEY_GOBO_BUILD_DESC = "hoy_water_gobo_build_desc"
 KEY_GOBO_BASE_ENERGY = "hoy_water_gobo_base_energy"
@@ -395,11 +398,417 @@ def _find_gobo_images(gobo_obj) -> tuple[object | None, object | None]:
     img2 = getattr(tex2, "image", None) if tex2 is not None else None
     if img1 is None:
         for nd in nt.nodes:
-            if getattr(nd, "type", "") == "TEX_IMAGE" and getattr(nd, "image", None) is not None:
-                if nd.image.get("hoy_water_seq_kind") == "caustics":
-                    img1 = nd.image
-                    break
+            if (
+                getattr(nd, "type", "") == "TEX_IMAGE"
+                and getattr(nd, "image", None) is not None
+                and nd.image.get("hoy_water_seq_kind") == "caustics"
+            ):
+                img1 = nd.image
+                break
     return img1, img2
+
+
+def _compute_caustic_shift_xy(
+    sn, dir_vec: Vector | None, eff_ior: float, bathy: bool
+) -> tuple[float, float]:
+    if bathy or dir_vec is None:
+        return 0.0, 0.0
+    clamped_dir = sn._clamp_low_sun_dir(dir_vec)
+    t0 = sn._refract_sun_dir_snell(clamped_dir, eff_ior)
+    inv_neg_tz = 1.0 / max(-t0.z, 1e-5)
+    return float(t0.x * inv_neg_tz), float(t0.y * inv_neg_tz)
+
+
+def _resolve_sync_sun_state(
+    scene,
+    target_waters: list,
+    *,
+    sun_obj,
+    sun_dir: tuple[float, float, float] | None,
+    sun_elevation_deg: float | None,
+    sun_rotation_deg: float | None,
+) -> tuple[Vector | None, float | None, bool]:
+    """Resolve raw un-clamped sun direction, signed elevation, and sun-off night flag."""
+    if sun_dir is not None:
+        raw_dir = Vector((float(sun_dir[0]), float(sun_dir[1]), float(sun_dir[2])))
+        if raw_dir.length > 1e-12:
+            raw_dir.normalize()
+            elev_deg, _rot_deg = _sky_angles_from_dir(raw_dir)
+            return raw_dir, elev_deg, False
+        return raw_dir, None, False
+
+    if sun_elevation_deg is not None:
+        elev_deg = float(sun_elevation_deg)
+        rot_deg = float(sun_rotation_deg or 0.0)
+        return _sun_dir_from_angles(elev_deg, rot_deg), elev_deg, False
+
+    probe_sun = sun_obj
+    if probe_sun is None and len(target_waters) == 1:
+        probe_sun = target_waters[0].get(own_mod.KEY_WATER_SUN_OBJ)
+    props = getattr(scene, "hoy_water_caustics", None)
+    if probe_sun is None and props is not None:
+        probe_sun = getattr(props, "sun_object", None)
+
+    if probe_sun is not None and own_mod.is_obj_live(probe_sun) and getattr(probe_sun, "type", "") == "LIGHT":
+        sun_energy = float(getattr(probe_sun.data, "energy", 0.0))
+        if not getattr(probe_sun, "hide_render", False) and sun_energy > 0.0:
+            raw_dir = (probe_sun.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+            elev_deg, _rot_deg = _sky_angles_from_dir(raw_dir)
+            return raw_dir, elev_deg, False
+        sky_node = _find_active_world_sky_node(scene)
+        if sky_node is None:
+            return None, None, True
+        elev_deg = math.degrees(float(getattr(sky_node, "sun_elevation", 0.0)))
+        rot_deg = math.degrees(float(getattr(sky_node, "sun_rotation", 0.0)))
+        return _sun_dir_from_angles(elev_deg, rot_deg), elev_deg, False
+
+    sky_node = _find_active_world_sky_node(scene)
+    if sky_node is not None:
+        elev_deg = math.degrees(float(getattr(sky_node, "sun_elevation", 0.0)))
+        rot_deg = math.degrees(float(getattr(sky_node, "sun_rotation", 0.0)))
+        return _sun_dir_from_angles(elev_deg, rot_deg), elev_deg, False
+
+    if props is not None and hasattr(props, "sun_dir"):
+        sd = props.sun_dir
+        v = Vector((float(sd[0]), float(sd[1]), float(sd[2])))
+        if v.length > 1e-12:
+            raw_dir = v.normalized()
+            elev_deg, _rot_deg = _sky_angles_from_dir(raw_dir)
+            return raw_dir, elev_deg, False
+    return None, None, False
+
+
+def _resolve_sync_preset_and_strength(
+    preset_u: str,
+    elev_deg: float | None,
+    night_by_sun_state: bool,
+    *,
+    day_strength: float | None,
+    golden_strength: float | None,
+    golden_mix: float | None,
+) -> tuple[str, float, float]:
+    """Resolve effective preset name, caustic strength, and golden mix factor."""
+    if preset_u == "AUTO":
+        if night_by_sun_state or (elev_deg is not None and elev_deg <= 0.5):
+            eff_preset = "NIGHT"
+        elif elev_deg is not None and elev_deg <= 18.0:
+            eff_preset = "GOLDEN"
+        else:
+            eff_preset = "DAY"
+    else:
+        eff_preset = preset_u
+
+    base_day = 1.0 if day_strength is None else float(day_strength)
+    base_golden = 1.0 if golden_strength is None else float(golden_strength)
+    if eff_preset == "NIGHT":
+        eff_strength = 0.0
+        eff_mix = 0.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
+    elif eff_preset == "GOLDEN":
+        twilight_ramp = (
+            _smoothstep(0.5, 4.0, elev_deg)
+            if (preset_u == "AUTO" and elev_deg is not None)
+            else 1.0
+        )
+        eff_strength = base_golden * twilight_ramp
+        eff_mix = 1.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
+    else:
+        eff_strength = base_day
+        eff_mix = 0.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
+    return eff_preset, eff_strength, eff_mix
+
+
+def _gobo_needs_sync_rebuild(gobo_obj, sn, raw_dir: Vector | None) -> tuple[bool, Vector | None]:
+    """Determine clamped target sun dir and whether it differs from the gobo's stored dir."""
+    prev_sd_raw = gobo_obj.get(KEY_GOBO_SUN_DIR)
+    if raw_dir is not None:
+        new_sd_clamped = sn._clamp_low_sun_dir(raw_dir)
+    elif prev_sd_raw is not None and len(prev_sd_raw) == 3:
+        new_sd_clamped = sn._clamp_low_sun_dir(
+            Vector((float(prev_sd_raw[0]), float(prev_sd_raw[1]), float(prev_sd_raw[2])))
+        )
+    else:
+        new_sd_clamped = None
+
+    changed_dir = True
+    if new_sd_clamped is not None and prev_sd_raw is not None and len(prev_sd_raw) == 3:
+        prev_sd = Vector((float(prev_sd_raw[0]), float(prev_sd_raw[1]), float(prev_sd_raw[2])))
+        if prev_sd.length > 1e-8 and (prev_sd.normalized() - new_sd_clamped).length <= 1e-5:
+            changed_dir = False
+    return changed_dir, new_sd_clamped
+
+
+def _rebuild_single_gobo_for_sync(
+    scene,
+    w_obj,
+    gobo_obj,
+    g_floor,
+    prev_sun,
+    g_sun,
+    rig_id: str,
+    *,
+    sn,
+    sun_obj,
+    new_sd_clamped: Vector,
+    sun_changed: bool,
+    eff_strength: float,
+    eff_mix: float,
+    camera_max_peak: float | None,
+    warnings: list[str],
+    failed_rebuilds: list[str],
+) -> tuple[bool, bool]:
+    """Atomically rebuild a single managed gobo light and return (rebuilt, rebuild_failed)."""
+    img1, img2 = _find_gobo_images(gobo_obj)
+    if img1 is None:
+        msg = (
+            f"Failed atomic gobo rebuild on '{gobo_obj.name}': "
+            "required primary caustics image is missing or unrecoverable."
+        )
+        warnings.append(msg)
+        failed_rebuilds.append(msg)
+        return False, True
+
+    gobo_snap = sn._snapshot_gobo_state(gobo_obj, scene)
+    old_data_list: list = []
+    new_light_data = None
+    try:
+        desc = json.loads(str(gobo_obj[KEY_GOBO_BUILD_DESC]))
+        eff_peak_rebuild = (
+            max(0.0, float(camera_max_peak))
+            if camera_max_peak is not None
+            else max(0.0, float(desc.get("caustic_camera_max_peak", 0.0)))
+        )
+        sn.build_or_update_gobo_light(
+            scene,
+            w_obj,
+            g_floor,
+            rig_id,
+            caustics_img=img1,
+            secondary_caustics_img=img2,
+            cx=desc["cx"],
+            cy=desc["cy"],
+            z_water=desc["z_water"],
+            domain_size_m=desc["domain_size_m"],
+            depth_m=desc["depth_m"],
+            dx_m=desc["dx_m"],
+            mode=desc["mode"],
+            sun_obj=g_sun,
+            sun_dir_unit=new_sd_clamped,
+            gobo_sun_energy=desc["gobo_sun_energy"],
+            gobo_spread_deg=desc["gobo_spread_deg"],
+            gobo_auto_sharpness=desc["gobo_auto_sharpness"],
+            start_frame=desc["start_frame"],
+            num_frames=desc["num_frames"],
+            is_loop=desc["is_loop"],
+            caustic_strength=eff_strength,
+            caustic_golden_mix=eff_mix,
+            caustic_camera_max_peak=eff_peak_rebuild,
+            tile_world_xy=bool(desc.get("tile_world_xy", False)),
+            offshore_fade_start_m=float(desc.get("offshore_fade_start_m", 0.0)),
+            offshore_fade_end_m=float(desc.get("offshore_fade_end_m", 0.0)),
+            old_data_out=old_data_list,
+        )
+        new_light_data = getattr(gobo_obj, "data", None)
+        if sun_changed:
+            warnings.extend(
+                reassign_rig_sun(
+                    w_obj,
+                    gobo_obj,
+                    g_floor,
+                    rig_id,
+                    sun_obj,
+                    old_sun_obj=prev_sun,
+                )
+            )
+    except Exception as exc:  # noqa: BLE001
+        if gobo_snap is not None:
+            sn._restore_gobo_state(gobo_obj, gobo_snap, scene)
+        if (
+            new_light_data is not None
+            and new_light_data is not (gobo_snap["data"] if gobo_snap else None)
+        ):
+            try:
+                if new_light_data.users == 0:
+                    bpy.data.lights.remove(new_light_data)
+            except ReferenceError:
+                pass
+        msg = f"Failed atomic gobo rebuild on '{gobo_obj.name}': {exc}"
+        warnings.append(msg)
+        failed_rebuilds.append(msg)
+        return False, True
+
+    # Commit: retire old managed light datablock only after reassign_rig_sun succeeded.
+    cur_data = getattr(gobo_obj, "data", None)
+    for old_ld, old_rid in old_data_list:
+        if (
+            old_ld is not None
+            and old_ld is not cur_data
+            and old_ld.get(sn._KEY_MAT_RIG_ID) == old_rid
+        ):
+            try:
+                if old_ld.users == 0:
+                    bpy.data.lights.remove(old_ld)
+            except ReferenceError:
+                pass
+    return True, False
+
+
+def _sync_rig_gobos_phase1(
+    scene,
+    w_obj,
+    rig_id: str,
+    *,
+    sn,
+    sun_obj,
+    raw_dir: Vector | None,
+    eff_preset: str,
+    eff_strength: float,
+    eff_mix: float,
+    camera_max_peak: float | None,
+    warnings: list[str],
+    failed_rebuilds: list[str],
+) -> tuple[list[tuple[object, object, object, bool, bool]], bool]:
+    """Phase 1: rebuild managed gobos owned by w_obj before mutating shader controls."""
+    _floors, gobos = own_mod.find_rig_objects_for_id(rig_id)
+    gobo_entries: list[tuple[object, object, object, bool, bool]] = []
+    for gobo_obj in gobos:
+        if gobo_obj.get(own_mod.KEY_GOBO_OWNER_OBJ) is not w_obj:
+            continue
+        g_data = getattr(gobo_obj, "data", None)
+        managed_data = gobo_obj.get(own_mod.KEY_GOBO_MANAGED_DATA)
+        if g_data is None or not _is_same_id(g_data, managed_data):
+            warnings.append(
+                f"Skipped gobo '{gobo_obj.name}': its light datablock does not match the "
+                "managed gobo datablock (preserving user-replaced light)."
+            )
+            continue
+
+        g_floor = gobo_obj.get(own_mod.KEY_GOBO_FLOOR_OBJ)
+        prev_sun = gobo_obj.get(own_mod.KEY_GOBO_SUN_OBJ)
+        g_sun = sun_obj if sun_obj is not None else prev_sun
+
+        rebuilt = False
+        rebuild_failed = False
+        sun_changed = sun_obj is not None and not _is_same_id(prev_sun, sun_obj)
+        pending_rebuild = bool(gobo_obj.get(KEY_GOBO_PENDING_REBUILD, False))
+        if eff_preset != "NIGHT" and KEY_GOBO_BUILD_DESC in gobo_obj:
+            changed_dir, new_sd_clamped = _gobo_needs_sync_rebuild(gobo_obj, sn, raw_dir)
+            if (changed_dir or sun_changed or pending_rebuild) and new_sd_clamped is not None:
+                rebuilt, rebuild_failed = _rebuild_single_gobo_for_sync(
+                    scene,
+                    w_obj,
+                    gobo_obj,
+                    g_floor,
+                    prev_sun,
+                    g_sun,
+                    rig_id,
+                    sn=sn,
+                    sun_obj=sun_obj,
+                    new_sd_clamped=new_sd_clamped,
+                    sun_changed=sun_changed,
+                    eff_strength=eff_strength,
+                    eff_mix=eff_mix,
+                    camera_max_peak=camera_max_peak,
+                    warnings=warnings,
+                    failed_rebuilds=failed_rebuilds,
+                )
+
+        if rebuild_failed:
+            return gobo_entries, True
+        gobo_entries.append((gobo_obj, g_floor, prev_sun, rebuilt, sun_changed))
+    return gobo_entries, False
+
+
+def _apply_sync_controls_to_tree(
+    nt,
+    props_holder,
+    sn,
+    *,
+    strength_node_name: str,
+    proj_en: bool,
+    ior: float | None,
+    default_ior: float,
+    eff_strength: float,
+    eff_mix: float,
+    contrast: float | None,
+    camera_max_peak: float | None,
+    raw_dir: Vector | None,
+) -> tuple[float, float]:
+    """Apply synchronized caustic lighting controls and Snell shifts to a node tree."""
+    bathy = bool(props_holder.get("hoy_water_bathymetry_used", False))
+    eff_ior = float(ior) if ior is not None else float(props_holder.get("hoy_water_ior", default_ior))
+    _set_value_node(nt, strength_node_name, eff_strength if proj_en else 0.0)
+    _set_value_node(nt, sn.NODE_CAUSTIC_GOLDEN_MIX, eff_mix)
+    if contrast is not None:
+        _set_value_node(nt, sn.NODE_CAUSTIC_CONTRAST, max(0.1, float(contrast)))
+    if camera_max_peak is not None:
+        _set_value_node(nt, sn.NODE_CAUSTIC_CAMERA_MAX_PEAK, max(0.0, float(camera_max_peak)))
+    shx, shy = _compute_caustic_shift_xy(sn, raw_dir, eff_ior, bathy)
+    _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT_X, 0.0 if bathy else shx)
+    _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT_Y, 0.0 if bathy else shy)
+    # Always keep Shift_X/Y zero when bathymetry_used=True.
+    if bathy:
+        _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_X, 0.0)
+        _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_Y, 0.0)
+    else:
+        sec_sd_raw = props_holder.get("hoy_water_secondary_sun_dir")
+        sec_ior = (
+            float(ior)
+            if ior is not None
+            else float(props_holder.get("hoy_water_secondary_ior", eff_ior))
+        )
+        if sec_sd_raw is not None and len(sec_sd_raw) == 3:
+            sec_dir = Vector((float(sec_sd_raw[0]), float(sec_sd_raw[1]), float(sec_sd_raw[2])))
+            if sec_dir.length > 1e-8:
+                sh2x, sh2y = _compute_caustic_shift_xy(sn, sec_dir, sec_ior, False)
+                _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_X, sh2x)
+                _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_Y, sh2y)
+    return shx, shy
+
+
+def _finalize_rig_gobos_phase4(
+    gobo_entries: list[tuple[object, object, object, bool, bool]],
+    sn,
+    *,
+    eff_preset: str,
+    eff_strength: float,
+    eff_mix: float,
+    camera_max_peak: float | None,
+) -> bool:
+    """Phase 4: finalize non-rebuilt gobo controls, NIGHT deferred rebuild flags, and energy."""
+    updated = False
+    for gobo_obj, _g_floor, _prev_sun, rebuilt, sun_changed in gobo_entries:
+        g_data = getattr(gobo_obj, "data", None)
+        nt_g = getattr(g_data, "node_tree", None)
+        if not rebuilt:
+            _set_value_node(nt_g, sn.NODE_CAUSTIC_STRENGTH, eff_strength)
+            _set_value_node(nt_g, sn.NODE_CAUSTIC_GOLDEN_MIX, eff_mix)
+            if camera_max_peak is not None:
+                eff_peak = max(0.0, float(camera_max_peak))
+                _set_value_node(nt_g, sn.NODE_CAUSTIC_CAMERA_MAX_PEAK, eff_peak)
+                if KEY_GOBO_BUILD_DESC in gobo_obj:
+                    try:
+                        desc_upd = json.loads(str(gobo_obj[KEY_GOBO_BUILD_DESC]))
+                        desc_upd["caustic_camera_max_peak"] = eff_peak
+                        gobo_obj[KEY_GOBO_BUILD_DESC] = json.dumps(desc_upd, separators=(",", ":"))
+                    except Exception as exc:  # noqa: BLE001
+                        _log.debug(
+                            "Could not update caustic_camera_max_peak in build desc on '%s': %s",
+                            getattr(gobo_obj, "name", ""),
+                            exc,
+                        )
+
+        if eff_preset == "NIGHT":
+            if sun_changed:
+                gobo_obj[KEY_GOBO_PENDING_REBUILD] = True
+            # Save base energy ONLY if absent so repeated NIGHT syncs never overwrite with 0.0!
+            if KEY_GOBO_BASE_ENERGY not in gobo_obj:
+                gobo_obj[KEY_GOBO_BASE_ENERGY] = float(g_data.energy)
+            g_data.energy = 0.0
+        elif not rebuilt and KEY_GOBO_BASE_ENERGY in gobo_obj:
+            g_data.energy = float(gobo_obj[KEY_GOBO_BASE_ENERGY])
+            del gobo_obj[KEY_GOBO_BASE_ENERGY]
+        updated = True
+    return updated
 
 
 def sync_caustic_lighting_controls(
@@ -426,104 +835,38 @@ def sync_caustic_lighting_controls(
         raise ValueError(f"Unsupported lighting preset {preset!r}; expected one of {_VALID_PRESETS}.")
 
     warnings: list[str] = []
-    target_waters: list = []
     if water_obj is not None:
-        if own_mod.is_obj_live(water_obj) and water_obj.get(own_mod.KEY_WATER_RIG_ID):
-            target_waters.append(water_obj)
-    else:
-        for obj in bpy.data.objects:
-            if _water_in_scene(obj, scene) and obj.get(own_mod.KEY_WATER_RIG_ID):
-                target_waters.append(obj)
-
-    # Resolve raw un-clamped sun direction & signed elevation.
-    raw_dir: Vector | None = None
-    elev_deg: float | None = None
-    rot_deg: float = 0.0
-    night_by_sun_state = False
-
-    if sun_dir is not None:
-        raw_dir = Vector((float(sun_dir[0]), float(sun_dir[1]), float(sun_dir[2])))
-        if raw_dir.length > 1e-12:
-            raw_dir.normalize()
-            elev_deg, rot_deg = _sky_angles_from_dir(raw_dir)
-    elif sun_elevation_deg is not None:
-        elev_deg = float(sun_elevation_deg)
-        rot_deg = float(sun_rotation_deg or 0.0)
-        raw_dir = _sun_dir_from_angles(elev_deg, rot_deg)
-    else:
-        probe_sun = sun_obj
-        if probe_sun is None and len(target_waters) == 1:
-            probe_sun = target_waters[0].get(own_mod.KEY_WATER_SUN_OBJ)
-        if probe_sun is None:
-            props = getattr(scene, "hoy_water_caustics", None)
-            probe_sun = getattr(props, "sun_object", None) if props is not None else None
-
-        if probe_sun is not None and own_mod.is_obj_live(probe_sun) and getattr(probe_sun, "type", "") == "LIGHT":
-            sun_energy = float(getattr(probe_sun.data, "energy", 0.0))
-            if not getattr(probe_sun, "hide_render", False) and sun_energy > 0.0:
-                raw_dir = (probe_sun.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
-                elev_deg, rot_deg = _sky_angles_from_dir(raw_dir)
-            else:
-                sky_node = _find_active_world_sky_node(scene)
-                if sky_node is not None:
-                    elev_deg = math.degrees(float(getattr(sky_node, "sun_elevation", 0.0)))
-                    rot_deg = math.degrees(float(getattr(sky_node, "sun_rotation", 0.0)))
-                    raw_dir = _sun_dir_from_angles(elev_deg, rot_deg)
-                else:
-                    night_by_sun_state = True
-        else:
-            sky_node = _find_active_world_sky_node(scene)
-            if sky_node is not None:
-                elev_deg = math.degrees(float(getattr(sky_node, "sun_elevation", 0.0)))
-                rot_deg = math.degrees(float(getattr(sky_node, "sun_rotation", 0.0)))
-                raw_dir = _sun_dir_from_angles(elev_deg, rot_deg)
-            else:
-                props = getattr(scene, "hoy_water_caustics", None)
-                if props is not None and hasattr(props, "sun_dir"):
-                    sd = props.sun_dir
-                    v = Vector((float(sd[0]), float(sd[1]), float(sd[2])))
-                    if v.length > 1e-12:
-                        raw_dir = v.normalized()
-                        elev_deg, rot_deg = _sky_angles_from_dir(raw_dir)
-
-    if preset_u == "AUTO":
-        if night_by_sun_state or (elev_deg is not None and elev_deg <= 0.5):
-            eff_preset = "NIGHT"
-        elif elev_deg is not None and elev_deg <= 18.0:
-            eff_preset = "GOLDEN"
-        else:
-            eff_preset = "DAY"
-    else:
-        eff_preset = preset_u
-
-    base_day = 1.0 if day_strength is None else float(day_strength)
-    base_golden = 1.0 if golden_strength is None else float(golden_strength)
-
-    if eff_preset == "NIGHT":
-        eff_strength = 0.0
-        eff_mix = 0.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
-    elif eff_preset == "GOLDEN":
-        twilight_ramp = (
-            _smoothstep(0.5, 4.0, elev_deg)
-            if (preset_u == "AUTO" and elev_deg is not None)
-            else 1.0
+        target_waters = (
+            [water_obj]
+            if own_mod.is_obj_live(water_obj) and water_obj.get(own_mod.KEY_WATER_RIG_ID)
+            else []
         )
-        eff_strength = base_golden * twilight_ramp
-        eff_mix = 1.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
     else:
-        eff_strength = base_day
-        eff_mix = 0.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
+        target_waters = [
+            obj
+            for obj in bpy.data.objects
+            if _water_in_scene(obj, scene) and obj.get(own_mod.KEY_WATER_RIG_ID)
+        ]
 
-    def _compute_shift_xy(dir_vec: Vector | None, eff_ior: float, bathy: bool) -> tuple[float, float]:
-        if bathy or dir_vec is None:
-            return 0.0, 0.0
-        clamped_dir = sn._clamp_low_sun_dir(dir_vec)
-        t0 = sn._refract_sun_dir_snell(clamped_dir, eff_ior)
-        inv_neg_tz = 1.0 / max(-t0.z, 1e-5)
-        return float(t0.x * inv_neg_tz), float(t0.y * inv_neg_tz)
+    raw_dir, elev_deg, night_by_sun_state = _resolve_sync_sun_state(
+        scene,
+        target_waters,
+        sun_obj=sun_obj,
+        sun_dir=sun_dir,
+        sun_elevation_deg=sun_elevation_deg,
+        sun_rotation_deg=sun_rotation_deg,
+    )
+    eff_preset, eff_strength, eff_mix = _resolve_sync_preset_and_strength(
+        preset_u,
+        elev_deg,
+        night_by_sun_state,
+        day_strength=day_strength,
+        golden_strength=golden_strength,
+        golden_mix=golden_mix,
+    )
 
     default_ior = 1.333 if ior is None else float(ior)
-    reported_shift_xy = _compute_shift_xy(raw_dir, default_ior, False)
+    reported_shift_xy = _compute_caustic_shift_xy(sn, raw_dir, default_ior, False)
     updated_rigs = 0
     failed_rebuilds: list[str] = []
 
@@ -532,149 +875,23 @@ def sync_caustic_lighting_controls(
         if not rig_id:
             continue
         rig_updated = False
-        rig_failed = False
         pending_shift_xy = reported_shift_xy
 
         # 1. Rebuild managed gobo lights FIRST (before mutating any shader controls).
-        _floors, gobos = own_mod.find_rig_objects_for_id(rig_id)
-        gobo_entries: list[tuple[object, object, object, bool, bool]] = []
-        for gobo_obj in gobos:
-            if gobo_obj.get(own_mod.KEY_GOBO_OWNER_OBJ) is not w_obj:
-                continue
-            g_data = getattr(gobo_obj, "data", None)
-            managed_data = gobo_obj.get(own_mod.KEY_GOBO_MANAGED_DATA)
-            if g_data is None or not _is_same_id(g_data, managed_data):
-                warnings.append(
-                    f"Skipped gobo '{gobo_obj.name}': its light datablock does not match the "
-                    "managed gobo datablock (preserving user-replaced light)."
-                )
-                continue
-
-            g_floor = gobo_obj.get(own_mod.KEY_GOBO_FLOOR_OBJ)
-            prev_sun = gobo_obj.get(own_mod.KEY_GOBO_SUN_OBJ)
-            g_sun = sun_obj if sun_obj is not None else prev_sun
-
-            # Check whether sun direction, sun object, or a deferred NIGHT sun switch needs rebuild.
-            rebuilt = False
-            rebuild_failed = False
-            sun_changed = (sun_obj is not None and not _is_same_id(prev_sun, sun_obj))
-            pending_rebuild = bool(gobo_obj.get(KEY_GOBO_PENDING_REBUILD, False))
-            if eff_preset != "NIGHT" and KEY_GOBO_BUILD_DESC in gobo_obj:
-                prev_sd_raw = gobo_obj.get(KEY_GOBO_SUN_DIR)
-                if raw_dir is not None:
-                    new_sd_clamped = sn._clamp_low_sun_dir(raw_dir)
-                elif prev_sd_raw is not None and len(prev_sd_raw) == 3:
-                    new_sd_clamped = sn._clamp_low_sun_dir(
-                        Vector((float(prev_sd_raw[0]), float(prev_sd_raw[1]), float(prev_sd_raw[2])))
-                    )
-                else:
-                    new_sd_clamped = None
-                changed_dir = True
-                if new_sd_clamped is not None and prev_sd_raw is not None and len(prev_sd_raw) == 3:
-                    prev_sd = Vector((float(prev_sd_raw[0]), float(prev_sd_raw[1]), float(prev_sd_raw[2])))
-                    if prev_sd.length > 1e-8 and (prev_sd.normalized() - new_sd_clamped).length <= 1e-5:
-                        changed_dir = False
-                if (changed_dir or sun_changed or pending_rebuild) and new_sd_clamped is not None:
-                    img1, img2 = _find_gobo_images(gobo_obj)
-                    if img1 is None:
-                        rebuild_failed = True
-                        msg = (
-                            f"Failed atomic gobo rebuild on '{gobo_obj.name}': "
-                            "required primary caustics image is missing or unrecoverable."
-                        )
-                        warnings.append(msg)
-                        failed_rebuilds.append(msg)
-                    else:
-                        gobo_snap = sn._snapshot_gobo_state(gobo_obj, scene)
-                        old_data_list: list = []
-                        new_light_data = None
-                        try:
-                            desc = json.loads(str(gobo_obj[KEY_GOBO_BUILD_DESC]))
-                            eff_peak_rebuild = (
-                                max(0.0, float(camera_max_peak))
-                                if camera_max_peak is not None
-                                else max(0.0, float(desc.get("caustic_camera_max_peak", 0.0)))
-                            )
-                            sn.build_or_update_gobo_light(
-                                scene,
-                                w_obj,
-                                g_floor,
-                                rig_id,
-                                caustics_img=img1,
-                                secondary_caustics_img=img2,
-                                cx=desc["cx"],
-                                cy=desc["cy"],
-                                z_water=desc["z_water"],
-                                domain_size_m=desc["domain_size_m"],
-                                depth_m=desc["depth_m"],
-                                dx_m=desc["dx_m"],
-                                mode=desc["mode"],
-                                sun_obj=g_sun,
-                                sun_dir_unit=new_sd_clamped,
-                                gobo_sun_energy=desc["gobo_sun_energy"],
-                                gobo_spread_deg=desc["gobo_spread_deg"],
-                                gobo_auto_sharpness=desc["gobo_auto_sharpness"],
-                                start_frame=desc["start_frame"],
-                                num_frames=desc["num_frames"],
-                                is_loop=desc["is_loop"],
-                                caustic_strength=eff_strength,
-                                caustic_golden_mix=eff_mix,
-                                caustic_camera_max_peak=eff_peak_rebuild,
-                                tile_world_xy=bool(desc.get("tile_world_xy", False)),
-                                offshore_fade_start_m=float(desc.get("offshore_fade_start_m", 0.0)),
-                                offshore_fade_end_m=float(desc.get("offshore_fade_end_m", 0.0)),
-                                old_data_out=old_data_list,
-                            )
-                            new_light_data = getattr(gobo_obj, "data", None)
-                            if sun_changed:
-                                warnings.extend(
-                                    reassign_rig_sun(
-                                        w_obj,
-                                        gobo_obj,
-                                        g_floor,
-                                        rig_id,
-                                        sun_obj,
-                                        old_sun_obj=prev_sun,
-                                    )
-                                )
-                            rebuilt = True
-                        except Exception as exc:  # noqa: BLE001
-                            if gobo_snap is not None:
-                                sn._restore_gobo_state(gobo_obj, gobo_snap, scene)
-                            if (
-                                new_light_data is not None
-                                and new_light_data is not (gobo_snap["data"] if gobo_snap else None)
-                            ):
-                                try:
-                                    if new_light_data.users == 0:
-                                        bpy.data.lights.remove(new_light_data)
-                                except ReferenceError:
-                                    pass
-                            rebuild_failed = True
-                            msg = f"Failed atomic gobo rebuild on '{gobo_obj.name}': {exc}"
-                            warnings.append(msg)
-                            failed_rebuilds.append(msg)
-                        else:
-                            # Commit: retire old managed light datablock only after reassign_rig_sun succeeded.
-                            cur_data = getattr(gobo_obj, "data", None)
-                            for old_ld, old_rid in old_data_list:
-                                if (
-                                    old_ld is not None
-                                    and old_ld is not cur_data
-                                    and old_ld.get(sn._KEY_MAT_RIG_ID) == old_rid
-                                ):
-                                    try:
-                                        if old_ld.users == 0:
-                                            bpy.data.lights.remove(old_ld)
-                                    except ReferenceError:
-                                        pass
-
-            if rebuild_failed:
-                rig_failed = True
-                break
-
-            gobo_entries.append((gobo_obj, g_floor, prev_sun, rebuilt, sun_changed))
-
+        gobo_entries, rig_failed = _sync_rig_gobos_phase1(
+            scene,
+            w_obj,
+            rig_id,
+            sn=sn,
+            sun_obj=sun_obj,
+            raw_dir=raw_dir,
+            eff_preset=eff_preset,
+            eff_strength=eff_strength,
+            eff_mix=eff_mix,
+            camera_max_peak=camera_max_peak,
+            warnings=warnings,
+            failed_rebuilds=failed_rebuilds,
+        )
         if rig_failed:
             continue
 
@@ -702,32 +919,21 @@ def sync_caustic_lighting_controls(
                 and str(ng.get(own_mod.KEY_WATER_RIG_ID, "")) == rig_id
                 and ng.get("hoy_water_owner_obj") in (None, w_obj)
             ):
-                bathy = bool(ng.get("hoy_water_bathymetry_used", False))
                 proj_en = bool(ng.get("hoy_water_shader_projection_enabled", True))
-                eff_ior = float(ior) if ior is not None else float(ng.get("hoy_water_ior", default_ior))
-                # Authoritative strength node on splice groups: HoY_Water_Caustic_Strength
-                _set_value_node(ng, sn.NODE_WATER_CAUSTIC_STRENGTH, eff_strength if proj_en else 0.0)
-                _set_value_node(ng, sn.NODE_CAUSTIC_GOLDEN_MIX, eff_mix)
-                if contrast is not None:
-                    _set_value_node(ng, sn.NODE_CAUSTIC_CONTRAST, max(0.1, float(contrast)))
-                if camera_max_peak is not None:
-                    _set_value_node(ng, sn.NODE_CAUSTIC_CAMERA_MAX_PEAK, max(0.0, float(camera_max_peak)))
-                shx, shy = _compute_shift_xy(raw_dir, eff_ior, bathy)
-                _set_value_node(ng, sn.NODE_CAUSTIC_SHIFT_X, 0.0 if bathy else shx)
-                _set_value_node(ng, sn.NODE_CAUSTIC_SHIFT_Y, 0.0 if bathy else shy)
-                # Always keep Shift_X/Y zero when bathymetry_used=True.
-                if bathy:
-                    _set_value_node(ng, sn.NODE_CAUSTIC_SHIFT2_X, 0.0)
-                    _set_value_node(ng, sn.NODE_CAUSTIC_SHIFT2_Y, 0.0)
-                else:
-                    sec_sd_raw = ng.get("hoy_water_secondary_sun_dir")
-                    sec_ior = float(ior) if ior is not None else float(ng.get("hoy_water_secondary_ior", eff_ior))
-                    if sec_sd_raw is not None and len(sec_sd_raw) == 3:
-                        sec_dir = Vector((float(sec_sd_raw[0]), float(sec_sd_raw[1]), float(sec_sd_raw[2])))
-                        if sec_dir.length > 1e-8:
-                            sh2x, sh2y = _compute_shift_xy(sec_dir, sec_ior, False)
-                            _set_value_node(ng, sn.NODE_CAUSTIC_SHIFT2_X, sh2x)
-                            _set_value_node(ng, sn.NODE_CAUSTIC_SHIFT2_Y, sh2y)
+                shx, shy = _apply_sync_controls_to_tree(
+                    ng,
+                    ng,
+                    sn,
+                    strength_node_name=sn.NODE_WATER_CAUSTIC_STRENGTH,
+                    proj_en=proj_en,
+                    ior=ior,
+                    default_ior=default_ior,
+                    eff_strength=eff_strength,
+                    eff_mix=eff_mix,
+                    contrast=contrast,
+                    camera_max_peak=camera_max_peak,
+                    raw_dir=raw_dir,
+                )
                 if proj_en:
                     pending_shift_xy = (shx, shy)
                 rig_updated = True
@@ -744,66 +950,38 @@ def sync_caustic_lighting_controls(
                 if nt is None:
                     continue
                 proj_mode = str(mat.get("hoy_water_projection_mode", "SHADER_PROJECTION"))
-                proj_en = bool(mat.get("hoy_water_shader_projection_enabled", proj_mode == "SHADER_PROJECTION"))
-                bathy = bool(mat.get("hoy_water_bathymetry_used", False))
-                eff_ior = float(ior) if ior is not None else float(mat.get("hoy_water_ior", default_ior))
-                # Authoritative strength node on existing floor trees: HoY_CausticStrength
-                _set_value_node(nt, sn.NODE_CAUSTIC_STRENGTH, eff_strength if proj_en else 0.0)
-                _set_value_node(nt, sn.NODE_CAUSTIC_GOLDEN_MIX, eff_mix)
-                if contrast is not None:
-                    _set_value_node(nt, sn.NODE_CAUSTIC_CONTRAST, max(0.1, float(contrast)))
-                if camera_max_peak is not None:
-                    _set_value_node(nt, sn.NODE_CAUSTIC_CAMERA_MAX_PEAK, max(0.0, float(camera_max_peak)))
-                shx, shy = _compute_shift_xy(raw_dir, eff_ior, bathy)
-                _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT_X, 0.0 if bathy else shx)
-                _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT_Y, 0.0 if bathy else shy)
-                if bathy:
-                    _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_X, 0.0)
-                    _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_Y, 0.0)
-                else:
-                    sec_sd_raw = mat.get("hoy_water_secondary_sun_dir")
-                    sec_ior = float(ior) if ior is not None else float(mat.get("hoy_water_secondary_ior", eff_ior))
-                    if sec_sd_raw is not None and len(sec_sd_raw) == 3:
-                        sec_dir = Vector((float(sec_sd_raw[0]), float(sec_sd_raw[1]), float(sec_sd_raw[2])))
-                        if sec_dir.length > 1e-8:
-                            sh2x, sh2y = _compute_shift_xy(sec_dir, sec_ior, False)
-                            _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_X, sh2x)
-                            _set_value_node(nt, sn.NODE_CAUSTIC_SHIFT2_Y, sh2y)
+                proj_en = bool(
+                    mat.get("hoy_water_shader_projection_enabled", proj_mode == "SHADER_PROJECTION")
+                )
+                _apply_sync_controls_to_tree(
+                    nt,
+                    mat,
+                    sn,
+                    strength_node_name=sn.NODE_CAUSTIC_STRENGTH,
+                    proj_en=proj_en,
+                    ior=ior,
+                    default_ior=default_ior,
+                    eff_strength=eff_strength,
+                    eff_mix=eff_mix,
+                    contrast=contrast,
+                    camera_max_peak=camera_max_peak,
+                    raw_dir=raw_dir,
+                )
                 rig_updated = True
 
         # 4. Finalize gobo controls, NIGHT deferred rebuild flags, and energy state.
-        for gobo_obj, g_floor, prev_sun, rebuilt, sun_changed in gobo_entries:
-            g_data = getattr(gobo_obj, "data", None)
-            nt_g = getattr(g_data, "node_tree", None)
-            if not rebuilt:
-                _set_value_node(nt_g, sn.NODE_CAUSTIC_STRENGTH, eff_strength)
-                _set_value_node(nt_g, sn.NODE_CAUSTIC_GOLDEN_MIX, eff_mix)
-                if camera_max_peak is not None:
-                    eff_peak = max(0.0, float(camera_max_peak))
-                    _set_value_node(nt_g, sn.NODE_CAUSTIC_CAMERA_MAX_PEAK, eff_peak)
-                    if KEY_GOBO_BUILD_DESC in gobo_obj:
-                        try:
-                            desc_upd = json.loads(str(gobo_obj[KEY_GOBO_BUILD_DESC]))
-                            desc_upd["caustic_camera_max_peak"] = eff_peak
-                            gobo_obj[KEY_GOBO_BUILD_DESC] = json.dumps(desc_upd, separators=(",", ":"))
-                        except Exception:  # noqa: BLE001
-                            pass
-
-            if eff_preset == "NIGHT":
-                if sun_changed:
-                    gobo_obj[KEY_GOBO_PENDING_REBUILD] = True
-                # Save base energy ONLY if absent so repeated NIGHT syncs never overwrite with 0.0!
-                if KEY_GOBO_BASE_ENERGY not in gobo_obj:
-                    gobo_obj[KEY_GOBO_BASE_ENERGY] = float(g_data.energy)
-                g_data.energy = 0.0
-            else:
-                if not rebuilt and KEY_GOBO_BASE_ENERGY in gobo_obj:
-                    g_data.energy = float(gobo_obj[KEY_GOBO_BASE_ENERGY])
-                    del gobo_obj[KEY_GOBO_BASE_ENERGY]
+        if _finalize_rig_gobos_phase4(
+            gobo_entries,
+            sn,
+            eff_preset=eff_preset,
+            eff_strength=eff_strength,
+            eff_mix=eff_mix,
+            camera_max_peak=camera_max_peak,
+        ):
             rig_updated = True
 
         reported_shift_xy = pending_shift_xy
-        if rig_updated and not rig_failed:
+        if rig_updated:
             updated_rigs += 1
 
     return {

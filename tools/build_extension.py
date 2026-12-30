@@ -52,13 +52,16 @@ def _read_init_version_text(source: str, *, label: str) -> str:
                 if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
                     raise RuntimeError(f"{label}: __version__ must be a string literal.")
                 matches.append(node.value.value)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and node.target.id == "__version__":
-                if node.value is None or not (
-                    isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
-                ):
-                    raise RuntimeError(f"{label}: __version__ must be a string literal.")
-                matches.append(node.value.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__version__"
+        ):
+            if node.value is None or not (
+                isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+            ):
+                raise RuntimeError(f"{label}: __version__ must be a string literal.")
+            matches.append(node.value.value)
     if len(matches) != 1:
         raise RuntimeError(
             f"{label}: expected exactly 1 top-level __version__ string literal, found {len(matches)}."

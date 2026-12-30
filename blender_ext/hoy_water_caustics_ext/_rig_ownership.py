@@ -269,9 +269,13 @@ def restore_receiver_slots(
         return 0, freed_mats, warnings
     rec_cnt = int(_get_prop(obj, KEY_RECV_SLOT_COUNT, 0) or 0)
     if rec_cnt <= 0:
-        if rig_id is None and owner_obj is None and require_dead_owner:
-            if not is_obj_live(_get_prop(obj, KEY_RECV_OWNER_OBJ)):
-                _del_keys(obj, (KEY_RECV_RIG_ID, KEY_RECV_OWNER_OBJ, KEY_RECV_SLOT_COUNT))
+        if (
+            rig_id is None
+            and owner_obj is None
+            and require_dead_owner
+            and not is_obj_live(_get_prop(obj, KEY_RECV_OWNER_OBJ))
+        ):
+            _del_keys(obj, (KEY_RECV_RIG_ID, KEY_RECV_OWNER_OBJ, KEY_RECV_SLOT_COUNT))
         return 0, freed_mats, warnings
 
     restored_count = 0
@@ -974,12 +978,16 @@ def has_orphaned_rigs() -> bool:
             if not is_obj_live(_get_prop(obj, KEY_RECV_OWNER_OBJ)):
                 return True
     for mat in bpy.data.materials:
-        if _get_prop(mat, KEY_MAT_SPLICE_RIG_ID):
-            if not is_obj_live(_get_prop(mat, KEY_MAT_SPLICE_OWNER)):
-                return True
-        if bool(_get_prop(mat, KEY_MAT_ISOLATED_COPY)) and bool(_get_prop(mat, KEY_MAT_MANAGED)):
-            if getattr(mat, "users", 1) == 0:
-                return True
+        if _get_prop(mat, KEY_MAT_SPLICE_RIG_ID) and not is_obj_live(
+            _get_prop(mat, KEY_MAT_SPLICE_OWNER)
+        ):
+            return True
+        if (
+            bool(_get_prop(mat, KEY_MAT_ISOLATED_COPY))
+            and bool(_get_prop(mat, KEY_MAT_MANAGED))
+            and getattr(mat, "users", 1) == 0
+        ):
+            return True
     for ng in bpy.data.node_groups:
         if (
             bool(_get_prop(ng, "hoy_water_managed_ng"))
@@ -1133,7 +1141,7 @@ def reconcile_orphaned_rigs(scene=None, *, _restored_floors: set | None = None) 
                 stats["materials_unspliced"] += 1
 
     # 5. Purge any orphaned 0-user managed materials & splice node groups left behind by deleted owners.
-    for mat in list(freed_recv_mats):
+    for mat in freed_recv_mats:
         try:
             if bool(mat.get(KEY_MAT_MANAGED)) and mat.users == 0:
                 bpy.data.materials.remove(mat)

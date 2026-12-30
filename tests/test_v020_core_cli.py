@@ -18,10 +18,10 @@ from unittest import mock
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 sys.dont_write_bytecode = True
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-import hoy_water_caustics as hwc  # noqa: E402
-from hoy_water_caustics import (  # noqa: E402
+import hoy_water_caustics as hwc
+from hoy_water_caustics import (
     MIN_SUN_ELEVATION_DEG,
     ConfigValidationError,
     EmitterRainConfig,
@@ -38,8 +38,8 @@ from hoy_water_caustics import (  # noqa: E402
     sky_angles_from_sun_dir,
     sun_dir_from_sky_angles,
 )
-from hoy_water_caustics.caustics import FrameOpticsStepper  # noqa: E402
-from hoy_water_caustics.exr_io import (  # noqa: E402
+from hoy_water_caustics._manifest import compute_file_sha256
+from hoy_water_caustics.exr_io import (
     BakeSession,
     ExrIOError,
     RelightSession,
@@ -48,9 +48,8 @@ from hoy_water_caustics.exr_io import (  # noqa: E402
     relight_sequence_from_dir,
     write_exr,
 )
-from hoy_water_caustics._manifest import compute_file_sha256  # noqa: E402
-from hoy_water_caustics.foam import FoamAccumulator  # noqa: E402
-from hoy_water_caustics.solver import IncrementalWaveSimulator  # noqa: E402
+from hoy_water_caustics.foam import FoamAccumulator
+from hoy_water_caustics.solver import IncrementalWaveSimulator
 
 
 def _run_cli(args: list[str]) -> tuple[int, str, str]:
@@ -883,9 +882,11 @@ class TestRound1CoreCliRegressions(unittest.TestCase):
 
                     return _Proxy()
 
-                with mock.patch("hoy_water_caustics.exr_io.oiio.ImageInput.open", side_effect=_spy_open):
-                    with self.assertRaises(OutputDirectoryUnsafeError, msg=case_name):
-                        relight_sequence_from_dir(src_dir, tdir / f"out_{case_name}")
+                with (
+                    mock.patch("hoy_water_caustics.exr_io.oiio.ImageInput.open", side_effect=_spy_open),
+                    self.assertRaises(OutputDirectoryUnsafeError, msg=case_name),
+                ):
+                    relight_sequence_from_dir(src_dir, tdir / f"out_{case_name}")
                 self.assertNotIn(target_file, read_calls, f"{case_name} read pixels of {target_file} before rejecting header")
 
             cases: list[tuple[str, str, np.ndarray, tuple[str, ...], dict[str, object]]] = [
@@ -1012,13 +1013,17 @@ class TestRound1CoreCliRegressions(unittest.TestCase):
                     ))
                 return res
 
-            with mock.patch("hoy_water_caustics.exr_io.os.fstat", side_effect=_unstable_fstat):
-                with self.assertRaises(ExrIOError):
-                    BakeSession(cfg, tdir / "unstable_out", bathymetry_path=bathy_p)
+            with (
+                mock.patch("hoy_water_caustics.exr_io.os.fstat", side_effect=_unstable_fstat),
+                self.assertRaises(ExrIOError),
+            ):
+                BakeSession(cfg, tdir / "unstable_out", bathymetry_path=bathy_p)
             self.assertEqual(set(tmp_dir.glob("hoy_bathy_*.exr")) - before_snaps, set())
 
     def test_relight_manifest_validation_constant_count_and_tamper_detection(self) -> None:
-        from hoy_water_caustics._manifest import read_and_validate_manifest_file as real_read_manifest
+        from hoy_water_caustics._manifest import (
+            read_and_validate_manifest_file as real_read_manifest,
+        )
 
         cfg_1 = SimulationConfig(
             resolution=16, num_frames=1, warmup_frames=0, rays_per_cell_axis=1, dispersion=False,
@@ -1211,7 +1216,9 @@ class TestRound3CoreRegressions(unittest.TestCase):
                 self.assertEqual(leftover, [], f"{field_name} left siblings: {leftover}")
 
     def test_relight_in_place_rejects_same_generation_edit_during_staged_exr_scan(self) -> None:
-        from hoy_water_caustics._recovery import read_exr_generation_id as real_read_exr_gen
+        from hoy_water_caustics._recovery import (
+            read_exr_generation_id as real_read_exr_gen,
+        )
 
         cfg = SimulationConfig(
             resolution=16,
@@ -1262,12 +1269,14 @@ class TestRound3CoreRegressions(unittest.TestCase):
                     injected["done"] = True
                 return res
 
-            with mock.patch(
-                "hoy_water_caustics.output_tx.read_exr_generation_id",
-                side_effect=_inject_during_staged_scan,
+            with (
+                mock.patch(
+                    "hoy_water_caustics.output_tx.read_exr_generation_id",
+                    side_effect=_inject_during_staged_scan,
+                ),
+                self.assertRaises(OutputDirectoryUnsafeError),
             ):
-                with self.assertRaises(OutputDirectoryUnsafeError):
-                    sess.step_unit()
+                sess.step_unit()
 
             self.assertTrue(injected["done"])
             self.assertIn(".stage.", str(injected["scanned_path"]))

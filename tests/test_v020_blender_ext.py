@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import tomllib
 import unittest
 import zipfile
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
@@ -54,7 +54,7 @@ def _run_blender(
     env: dict[str, str],
     timeout_s: float = 240.0,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
+    proc = subprocess.run(  # nosec B603
         [str(blender_exe), "-b", "--python-exit-code", "1", *args],
         cwd=str(cwd),
         env=env,
@@ -725,10 +725,10 @@ class TestV020BlenderExtension(unittest.TestCase):
     def test_version_parity_gate_positive_and_negative(self) -> None:
         if str(TOOLS_DIR) not in sys.path:
             sys.path.insert(0, str(TOOLS_DIR))
-        import build_extension  # noqa: E402
+        import build_extension
 
         # Plain-Python import check: build_extension must NOT pull in hoy_water_caustics/numpy/OIIO.
-        probe = subprocess.run(
+        probe = subprocess.run(  # nosec B603
             [
                 sys.executable,
                 "-B",
@@ -803,7 +803,7 @@ class TestV020BlenderExtension(unittest.TestCase):
     def test_v020_e2e_operators_and_state_transitions(self) -> None:
         if str(TOOLS_DIR) not in sys.path:
             sys.path.insert(0, str(TOOLS_DIR))
-        import build_extension  # noqa: E402
+        import build_extension
 
         with tempfile.TemporaryDirectory(prefix="basinfx_v020_e2e_") as tmp:
             tmp_path = Path(tmp)
@@ -817,7 +817,7 @@ class TestV020BlenderExtension(unittest.TestCase):
             zip_path = build_extension.build_extension_zip(dist_dir, blender_exe=self.blender_exe)
             env = _isolated_blender_env(cfg_dir, ext_dir)
 
-            install_proc = subprocess.run(
+            install_proc = subprocess.run(  # nosec B603
                 [
                     str(self.blender_exe),
                     "--factory-startup",

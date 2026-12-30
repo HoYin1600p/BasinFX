@@ -12,8 +12,9 @@ import tempfile
 import time
 import uuid
 import warnings
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Mapping, Sequence
+from typing import Any, BinaryIO
 
 import numpy as np
 import OpenImageIO as oiio
@@ -1340,7 +1341,7 @@ class RelightSession:
                     f"overrides must be a mapping (got {type(overrides).__name__})."
                 )
             bad_keys = sorted(
-                k for k in overrides.keys() if not isinstance(k, str) or k not in _RELIGHT_ALLOWED_OVERRIDE_KEYS
+                k for k in overrides if not isinstance(k, str) or k not in _RELIGHT_ALLOWED_OVERRIDE_KEYS
             )
             if bad_keys:
                 raise ConfigValidationError(
@@ -1657,7 +1658,8 @@ class RelightSession:
             self._revalidate_source_manifest()
 
     def _complete_frame(self, frame_num: int, frame_offset: int) -> None:
-        assert self._cur_height is not None and self._cur_optics is not None
+        if self._cur_height is None or self._cur_optics is None:
+            raise RuntimeError("RelightSession frame state missing height or optics output.")
         h_rms = float(np.sqrt(np.mean(np.square(self._cur_height.astype(np.float64)))))
         foam_stats: dict[str, float] | None = None
         if self._keep_foam:
@@ -1734,15 +1736,14 @@ class RelightSession:
                 self._tx_entered = True
                 if self._tx.warnings:
                     self._warnings.extend(self._tx.warnings)
-                if self._in_place:
-                    if (
-                        self._tx.orig_target_kind != "OWNED"
-                        or self._tx.prev_generation_id != self._src_gen_id
-                    ):
-                        raise OutputDirectoryUnsafeError(
-                            f"In-place relight source generation changed during lock acquisition: "
-                            f"expected {self._src_gen_id!r}, got {self._tx.prev_generation_id!r}"
-                        )
+                if self._in_place and (
+                    self._tx.orig_target_kind != "OWNED"
+                    or self._tx.prev_generation_id != self._src_gen_id
+                ):
+                    raise OutputDirectoryUnsafeError(
+                        f"In-place relight source generation changed during lock acquisition: "
+                        f"expected {self._src_gen_id!r}, got {self._tx.prev_generation_id!r}"
+                    )
                 self._state = "PREFLIGHT"
                 self._tick_progress()
                 return True
@@ -1812,7 +1813,8 @@ class RelightSession:
                 return True
 
             if self._state == "OPTICS":
-                assert self._optics is not None
+                if self._optics is None:
+                    raise RuntimeError("RelightSession optics stepper is not initialized.")
                 more = self._optics.step_chunk(
                     max_dda_iters=MAX_DDA_ITERS_PER_UNIT,
                     max_elapsed_s=0.10,

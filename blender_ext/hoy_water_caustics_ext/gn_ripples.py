@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import bpy
 
 from . import _rig_ownership as own_mod
+
+_log = logging.getLogger(__name__)
 
 GN_GROUP_NAME = "HoY_GN_Ripples"
 GN_MOD_NAME = "HoY_GN_Ripples"
@@ -657,8 +660,12 @@ def _compute_active_spray_area(
                 if used_to_mesh and eval_obj is not None:
                     try:
                         eval_obj.to_mesh_clear()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        _log.debug(
+                            "to_mesh_clear failed for '%s': %s",
+                            getattr(target_obj, "name", ""),
+                            exc,
+                        )
 
         # Hide the spray modifier AND every modifier after it in the stack.
         for mod in tail_mods:
@@ -895,28 +902,8 @@ def _is_valid_managed_spray_group(ng, mode: str, *, tile_world_xy: bool = False)
     return True
 
 
-def _build_spray_node_group(mode: str = "periodic", *, tile_world_xy: bool = False):
-    if mode not in ("periodic", "bounded"):
-        raise ValueError(f"Unsupported boundary mode for spray rig: {mode!r}")
-    base_name = GN_SPRAY_GROUP_PERIODIC if mode == "periodic" else GN_SPRAY_GROUP_BOUNDED
-    if tile_world_xy and mode == "bounded":
-        base_name = f"{base_name}_Tiled"
-    fallback_name = f"{base_name}_HoY"
-    ext = "REPEAT" if (mode == "periodic" or tile_world_xy) else "EXTEND"
-
-    for cand_name in (base_name, fallback_name):
-        existing = bpy.data.node_groups.get(cand_name)
-        if _is_valid_managed_spray_group(existing, mode, tile_world_xy=tile_world_xy):
-            return existing
-
-    name = base_name if bpy.data.node_groups.get(base_name) is None else fallback_name
-    ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
-    ng[_KEY_MANAGED_NG] = True
-    ng[_KEY_GROUP_KIND] = "spray"
-    ng["hoy_water_boundary_mode"] = mode
-    ng["hoy_water_spray_ext_mode"] = "periodic" if tile_world_xy else mode
-    ng[_KEY_GRAPH_VERSION] = _SPRAY_GRAPH_VERSION
-
+def _declare_spray_group_interface(ng) -> None:
+    """Create all public input/output sockets for a managed spray Geometry Nodes group."""
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     ng.interface.new_socket("Foam Image", in_out="INPUT", socket_type="NodeSocketImage")
@@ -970,47 +957,9 @@ def _build_spray_node_group(mode: str = "periodic", *, tile_world_xy: bool = Fal
     s_life.min_value = 0.02
     s_life.max_value = 5.0
 
-    nodes = ng.nodes
-    links = ng.links
 
-    g_in = nodes.new("NodeGroupInput")
-    g_in.location = (-1800, 0)
-    g_out = nodes.new("NodeGroupOutput")
-    g_out.location = (1700, 0)
-
-    # Object-to-world and world-to-local transforms so moved/rotated/scaled meshes work properly.
-    self_obj = nodes.new("GeometryNodeSelfObject")
-    self_obj.location = (-1680, -320)
-    obj_info = nodes.new("GeometryNodeObjectInfo")
-    obj_info.transform_space = "ORIGINAL"
-    obj_info.location = (-1520, -320)
-    links.new(self_obj.outputs["Self Object"], obj_info.inputs["Object"])
-
-    inv_mat = nodes.new("FunctionNodeInvertMatrix")
-    inv_mat.location = (-1320, -480)
-    links.new(obj_info.outputs["Transform"], inv_mat.inputs["Matrix"])
-
-    # Simulation Zone created before candidate emission so emission density scales by Delta Time
-    # (making Spray Density genuinely per world m^2 per second, independent of FPS).
-    empty_pts = nodes.new("GeometryNodePoints")
-    empty_pts.location = (-100, 120)
-    empty_pts.inputs["Count"].default_value = 0
-
-    sim_in = nodes.new("GeometryNodeSimulationInput")
-    sim_in.location = (100, 120)
-    sim_out = nodes.new("GeometryNodeSimulationOutput")
-    sim_out.location = (1180, 120)
-    sim_in.pair_with_output(sim_out)
-    links.new(empty_pts.outputs["Points"], sim_in.inputs["Geometry"])
-
-    cmp_skip = nodes.new("FunctionNodeCompare")
-    cmp_skip.data_type = "FLOAT"
-    cmp_skip.operation = "LESS_EQUAL"
-    cmp_skip.location = (960, 340)
-    cmp_skip.inputs["B"].default_value = 0.0
-    links.new(sim_in.outputs["Delta Time"], cmp_skip.inputs["A"])
-    links.new(cmp_skip.outputs["Result"], sim_out.inputs["Skip"])
-
+def _wire_spray_domain_mask_nodes(nodes, links, g_in, obj_info, sim_in):
+    """Wire frame wrapping, world-space emitter transform, active-radius mask, and distribution."""
     # Frame index: cyclic start_frame + ((frame - start_frame) mod num_frames) or clamped.
     # Placed before distribution so looping spray seeds repeat from cycle 2 onward.
     scene_time = nodes.new("GeometryNodeInputSceneTime")
@@ -1146,7 +1095,11 @@ def _build_spray_node_group(mode: str = "periodic", *, tile_world_xy: bool = Fal
     links.new(pre_sel.outputs["Boolean"], dist_pts.inputs["Selection"])
     links.new(dens_dt.outputs["Value"], dist_pts.inputs["Density"])
     links.new(f_sw.outputs["Output"], dist_pts.inputs["Seed"])
+    return f_sw, dist_pts
 
+
+def _wire_spray_foam_filter_nodes(nodes, links, g_in, obj_info, inv_mat, f_sw, dist_pts, ext: str):
+    """Sample foam sequence, filter downward/low-foam points, and return local-space points."""
     # Distributed point positions are ALREADY in world space — sample directly for foam UV.
     pos = nodes.new("GeometryNodeInputPosition")
     pos.location = (-880, -360)
@@ -1306,7 +1259,13 @@ def _build_spray_node_group(mode: str = "periodic", *, tile_world_xy: bool = Fal
     pts_local.location = (560, -180)
     links.new(del_low.outputs["Geometry"], pts_local.inputs["Geometry"])
     links.new(surv_local.outputs["Vector"], pts_local.inputs["Position"])
+    return pts_local
 
+
+def _wire_spray_ballistics_and_instances(
+    nodes, links, g_in, g_out, inv_mat, sim_in, sim_out, f_sw, pts_local
+) -> None:
+    """Wire initial launch attributes, ballistic integration, retirement, and droplet instancing."""
     # Initial world-space launch velocity transformed into local space (seeded by wrapped frame).
     rand_vx = nodes.new("FunctionNodeRandomValue")
     rand_vx.data_type = "FLOAT"
@@ -1537,6 +1496,75 @@ def _build_spray_node_group(mode: str = "periodic", *, tile_world_xy: bool = Fal
     links.new(inst.outputs["Instances"], join_out.inputs["Geometry"])
     links.new(join_out.outputs["Geometry"], g_out.inputs["Geometry"])
 
+
+def _build_spray_node_group(mode: str = "periodic", *, tile_world_xy: bool = False):
+    if mode not in ("periodic", "bounded"):
+        raise ValueError(f"Unsupported boundary mode for spray rig: {mode!r}")
+    base_name = GN_SPRAY_GROUP_PERIODIC if mode == "periodic" else GN_SPRAY_GROUP_BOUNDED
+    if tile_world_xy and mode == "bounded":
+        base_name = f"{base_name}_Tiled"
+    fallback_name = f"{base_name}_HoY"
+    ext = "REPEAT" if (mode == "periodic" or tile_world_xy) else "EXTEND"
+
+    for cand_name in (base_name, fallback_name):
+        existing = bpy.data.node_groups.get(cand_name)
+        if _is_valid_managed_spray_group(existing, mode, tile_world_xy=tile_world_xy):
+            return existing
+
+    name = base_name if bpy.data.node_groups.get(base_name) is None else fallback_name
+    ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    ng[_KEY_MANAGED_NG] = True
+    ng[_KEY_GROUP_KIND] = "spray"
+    ng["hoy_water_boundary_mode"] = mode
+    ng["hoy_water_spray_ext_mode"] = "periodic" if tile_world_xy else mode
+    ng[_KEY_GRAPH_VERSION] = _SPRAY_GRAPH_VERSION
+
+    _declare_spray_group_interface(ng)
+
+    nodes = ng.nodes
+    links = ng.links
+
+    g_in = nodes.new("NodeGroupInput")
+    g_in.location = (-1800, 0)
+    g_out = nodes.new("NodeGroupOutput")
+    g_out.location = (1700, 0)
+
+    # Object-to-world and world-to-local transforms so moved/rotated/scaled meshes work properly.
+    self_obj = nodes.new("GeometryNodeSelfObject")
+    self_obj.location = (-1680, -320)
+    obj_info = nodes.new("GeometryNodeObjectInfo")
+    obj_info.transform_space = "ORIGINAL"
+    obj_info.location = (-1520, -320)
+    links.new(self_obj.outputs["Self Object"], obj_info.inputs["Object"])
+
+    inv_mat = nodes.new("FunctionNodeInvertMatrix")
+    inv_mat.location = (-1320, -480)
+    links.new(obj_info.outputs["Transform"], inv_mat.inputs["Matrix"])
+
+    # Simulation Zone created before candidate emission so emission density scales by Delta Time
+    # (making Spray Density genuinely per world m^2 per second, independent of FPS).
+    empty_pts = nodes.new("GeometryNodePoints")
+    empty_pts.location = (-100, 120)
+    empty_pts.inputs["Count"].default_value = 0
+
+    sim_in = nodes.new("GeometryNodeSimulationInput")
+    sim_in.location = (100, 120)
+    sim_out = nodes.new("GeometryNodeSimulationOutput")
+    sim_out.location = (1180, 120)
+    sim_in.pair_with_output(sim_out)
+    links.new(empty_pts.outputs["Points"], sim_in.inputs["Geometry"])
+
+    cmp_skip = nodes.new("FunctionNodeCompare")
+    cmp_skip.data_type = "FLOAT"
+    cmp_skip.operation = "LESS_EQUAL"
+    cmp_skip.location = (960, 340)
+    cmp_skip.inputs["B"].default_value = 0.0
+    links.new(sim_in.outputs["Delta Time"], cmp_skip.inputs["A"])
+    links.new(cmp_skip.outputs["Result"], sim_out.inputs["Skip"])
+
+    f_sw, dist_pts = _wire_spray_domain_mask_nodes(nodes, links, g_in, obj_info, sim_in)
+    pts_local = _wire_spray_foam_filter_nodes(nodes, links, g_in, obj_info, inv_mat, f_sw, dist_pts, ext)
+    _wire_spray_ballistics_and_instances(nodes, links, g_in, g_out, inv_mat, sim_in, sim_out, f_sw, pts_local)
     return ng
 
 
