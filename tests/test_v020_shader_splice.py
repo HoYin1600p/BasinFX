@@ -832,6 +832,506 @@ with tempfile.TemporaryDirectory() as td:
     assert abs(res_sky["sun_elevation_deg"] - 7.5) < 0.05
     results["f5_secondary_and_lighting_sync_ok"] = True
 
+    # ------------------------------------------------------------------
+    # 7. Round 1 Regression Tests (Items 1-14)
+    # ------------------------------------------------------------------
+    # 7a. Planar splice sync updates BOTH nonzero Shift_X and Shift_Y (no short-circuit!).
+    scene = reset_scene()
+    h7, n7, c7, f7 = make_exr_seq(tmp / "seq_r1", caustic_val=3.0, foam_splash=0.9)
+    w7 = make_plane("WaterR1", size=4.0, loc=(0, 0, 0.0))
+    f7_obj = make_plane("FloorR1", size=4.0, loc=(0, 0, -1.0))
+    m_r1 = bpy.data.materials.new("M_R1")
+    sn._ensure_node_tree(m_r1)
+    f7_obj.data.materials.append(m_r1)
+    r_r1 = sn.apply_water_caustic_rig(
+        scene, w7, f7_obj,
+        height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.0,
+        projection_mode="SHADER_PROJECTION", splice_into_existing_material=True,
+        sun_dir=(0.0, 0.0, -1.0), apply_h3_cycles_preset=False,
+    )
+    sp_r1_ng = bpy.data.node_groups[f"HoY_CausticSplice_{r_r1['rig_id'][:8]}"]
+    sync_xy = sn.sync_caustic_lighting_controls(
+        scene, preset="DAY", water_obj=w7, sun_dir=(0.35, -0.45, -0.82)
+    )
+    shx_val = sp_r1_ng.nodes[sn.NODE_CAUSTIC_SHIFT_X].outputs[0].default_value
+    shy_val = sp_r1_ng.nodes[sn.NODE_CAUSTIC_SHIFT_Y].outputs[0].default_value
+    assert abs(shx_val) > 0.1 and abs(shy_val) > 0.1, f"Shift_X/Y short-circuited: ({shx_val}, {shy_val})"
+    assert abs(shx_val - sync_xy["shift_xy"][0]) < 1e-5
+    assert abs(shy_val - sync_xy["shift_xy"][1]) < 1e-5
+    own.detach_rig(w7, scene=scene)
+    results["r1_shift_xy_both_updated_ok"] = True
+
+    # 7b. Physical projection lower-angle limit parity with core 0.05 (~2.866 deg).
+    low_d = sn._clamp_low_sun_dir(Vector((0.8, 0.6, -0.01)))
+    assert abs(low_d.z - (-0.05)) < 1e-5, f"Expected z=-0.05, got {low_d.z}"
+    results["r1_lower_angle_parity_ok"] = True
+
+    # 7c. Bounded splice raised prop near shifted edge does NOT blacken (real CPU Cycles render).
+    scene = reset_scene()
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    hb, nb, cb, _ = make_exr_seq(tmp / "seq_bounded_edge", caustic_val=2.0)
+    wb = make_plane("WaterBnd", size=4.0, loc=(0, 0, 0.0))
+    prop_edge = make_plane("PropEdge", size=0.4, loc=(1.85, 0.0, -0.05))
+    mat_edge = bpy.data.materials.new("M_Edge")
+    nt_ed = sn._ensure_node_tree(mat_edge)
+    nt_ed.nodes.clear()
+    out_ed = nt_ed.nodes.new("ShaderNodeOutputMaterial")
+    em_ed = nt_ed.nodes.new("ShaderNodeEmission")
+    bsdf_ed = nt_ed.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf_ed.inputs["Base Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    nt_ed.links.new(bsdf_ed.outputs["BSDF"], out_ed.inputs["Surface"])
+    prop_edge.data.materials.append(mat_edge)
+    sn.apply_water_caustic_rig(
+        scene, wb, prop_edge,
+        height_pattern_first=hb, normal_pattern_first=nb, caustics_pattern_first=cb,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        mode="bounded", sun_dir=(0.6, 0.0, -0.8),
+        projection_mode="SHADER_PROJECTION",
+        splice_into_existing_material=True,
+        splice_apply_absorption=False,
+        apply_h3_cycles_preset=False,
+    )
+    sp_ed_nd = [n for n in nt_ed.nodes if n.type == "GROUP" and n.get("hoy_water_caustic_splice")][0]
+    nt_ed.links.new(sp_ed_nd.outputs["Color"], em_ed.inputs["Color"])
+    nt_ed.links.new(em_ed.outputs["Emission"], out_ed.inputs["Surface"])
+    wb.hide_render = True
+    # At x=1.85, z=-0.05, depth_m=1.5: h_bed=+1.45, shifted x > 2.0 (u1 > 1.0), unshifted u0 < 1.0!
+    px_edge = render_topdown_pixel(scene, (1.85, 0.0, 0.5))
+    assert np.allclose(px_edge, 1.0, atol=0.05), f"Bounded splice raised prop blackened at shifted edge: {px_edge}"
+    own.detach_rig(wb, scene=scene)
+    results["r1_bounded_edge_no_black_ok"] = True
+
+    # 7d. 3 consecutive splice_into_existing_water=True from an empty slot never stack wrappers.
+    scene = reset_scene()
+    w_emp = make_plane("WaterEmpty", size=4.0, loc=(0, 0, 0.0))
+    assert w_emp.active_material is None
+    for _pass in range(3):
+        sn.apply_water_caustic_rig(
+            scene, w_emp, None,
+            height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+            start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.0,
+            projection_mode="SHADER_PROJECTION",
+            splice_into_existing_water=True,
+            apply_h3_cycles_preset=False,
+        )
+        lp_cnt = sum(1 for n in w_emp.active_material.node_tree.nodes if n.type == "LIGHT_PATH")
+        assert lp_cnt == 1, f"Wrapper stacked on pass {_pass + 1}: {lp_cnt} LightPath nodes!"
+        assert not bool(w_emp.active_material.get("hoy_water_water_splice")), "Empty slot water must not become recursive splice copy!"
+    own.detach_rig(w_emp, scene=scene)
+    results["r1_empty_water_no_stack_ok"] = True
+
+    # 7e. Two live rigs sharing one material + detach in both orders cleanly isolates/restores.
+    for detach_first in ("A", "B"):
+        scene = reset_scene()
+        wA = make_plane("WaterA", size=4.0, loc=(-5, 0, 0))
+        wB = make_plane("WaterB", size=4.0, loc=(5, 0, 0))
+        fA = make_plane("FloorA", size=4.0, loc=(-5, 0, -1))
+        fB = make_plane("FloorB", size=4.0, loc=(5, 0, -1))
+        m_sh = bpy.data.materials.new("M_TwoRigs")
+        nt_sh = sn._ensure_node_tree(m_sh)
+        bsdf_sh = next(n for n in nt_sh.nodes if n.type == "BSDF_PRINCIPLED")
+        bsdf_sh.inputs["Base Color"].default_value = (0.2, 0.4, 0.6, 1.0)
+        fA.data.materials.append(m_sh)
+        fB.data.materials.append(m_sh)
+        rA = sn.apply_water_caustic_rig(
+            scene, wA, fA,
+            height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+            start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.0,
+            projection_mode="SHADER_PROJECTION", splice_into_existing_material=True,
+            target_materials=[m_sh], apply_h3_cycles_preset=False,
+        )
+        rB = sn.apply_water_caustic_rig(
+            scene, wB, fB,
+            height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+            start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.0,
+            projection_mode="SHADER_PROJECTION", splice_into_existing_material=True,
+            apply_h3_cycles_preset=False,
+        )
+        # fB MUST have an isolated copy with ZERO splice nodes belonging to rig A!
+        assert fB.active_material is not m_sh
+        fb_sp = [n for n in fB.active_material.node_tree.nodes if n.get("hoy_water_caustic_splice")]
+        assert len(fb_sp) == 1 and fb_sp[0].get(own.KEY_WATER_RIG_ID) == rB["rig_id"], \
+            f"Cross-rig splice leak detected on fB! nodes={[(n.name, n.get(own.KEY_WATER_RIG_ID)) for n in fb_sp]}"
+        if detach_first == "A":
+            own.detach_rig(wA, scene=scene)
+            assert len([n for n in fB.active_material.node_tree.nodes if n.get("hoy_water_caustic_splice")]) == 1
+            own.detach_rig(wB, scene=scene)
+        else:
+            own.detach_rig(wB, scene=scene)
+            assert len([n for n in fA.active_material.node_tree.nodes if n.get("hoy_water_caustic_splice")]) == 1
+            own.detach_rig(wA, scene=scene)
+        assert fA.active_material is m_sh and fB.active_material is m_sh
+        assert not any(n.get("hoy_water_caustic_splice") for n in m_sh.node_tree.nodes)
+        assert not any(m.get("hoy_water_caustic_isolated_copy") for m in bpy.data.materials)
+    results["r1_two_rig_isolation_both_orders_ok"] = True
+
+    # 7f. NIGHT -> DAY -> manual energy edit -> NIGHT -> DAY respects edited energy;
+    #     user-replaced gobo.data prevents NIGHT from zeroing unrelated light;
+    #     camera_max_peak persists in gobo descriptor;
+    #     sun_obj switch through sync updates Light Linking & pointers;
+    #     MULTIPLE_SCATTERING sky detection.
+    scene = reset_scene()
+    w_g = make_plane("WaterG", size=4.0, loc=(0, 0, 0.0))
+    f_g = make_plane("FloorG", size=4.0, loc=(0, 0, -1.5))
+    s_d1 = bpy.data.lights.new("SunG1", type="SUN")
+    s_d1.energy = 3.0
+    sun_g1 = bpy.data.objects.new("SunG1", s_d1)
+    sun_g1.rotation_euler = (math.radians(35.0), 0.0, math.radians(15.0))
+    scene.collection.objects.link(sun_g1)
+    s_d2 = bpy.data.lights.new("SunG2", type="SUN")
+    s_d2.energy = 5.0
+    sun_g2 = bpy.data.objects.new("SunG2", s_d2)
+    sun_g2.rotation_euler = (math.radians(35.0), 0.0, math.radians(15.0))
+    scene.collection.objects.link(sun_g2)
+
+    rg = sn.apply_water_caustic_rig(
+        scene, w_g, f_g,
+        height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_g1, projection_mode="GOBO_PLUS_ABSORPTION",
+        apply_h3_cycles_preset=False,
+    )
+    gb = rg["gobo_obj"]
+    e0 = float(gb.data.energy)
+    sn.sync_caustic_lighting_controls(scene, preset="NIGHT", water_obj=w_g)
+    assert gb.data.energy == 0.0
+    sn.sync_caustic_lighting_controls(scene, preset="DAY", water_obj=w_g, sun_obj=sun_g1, camera_max_peak=4.5)
+    assert abs(gb.data.energy - e0) < 1e-4
+    assert ls.KEY_GOBO_BASE_ENERGY not in gb, "DAY restore must delete KEY_GOBO_BASE_ENERGY!"
+    # Confirm camera_max_peak persisted in descriptor!
+    desc_g = json.loads(str(gb[ls.KEY_GOBO_BUILD_DESC]))
+    assert abs(desc_g["caustic_camera_max_peak"] - 4.5) < 1e-5
+    # Manual energy edit -> NIGHT -> DAY respects edited energy!
+    gb.data.energy = e0 + 777.0
+    sn.sync_caustic_lighting_controls(scene, preset="NIGHT", water_obj=w_g)
+    assert gb.data.energy == 0.0
+    sn.sync_caustic_lighting_controls(scene, preset="DAY", water_obj=w_g, sun_obj=sun_g1)
+    assert abs(gb.data.energy - (e0 + 777.0)) < 1e-3, f"Edited energy lost: {gb.data.energy}"
+
+    # Switch sun_obj through sync (same direction) updates LL & stored pointers!
+    sn.sync_caustic_lighting_controls(scene, preset="DAY", water_obj=w_g, sun_obj=sun_g2)
+    assert gb.get(own.KEY_GOBO_SUN_OBJ) is sun_g2
+    assert w_g.get(own.KEY_WATER_SUN_OBJ) is sun_g2
+    assert f_g.get(own.KEY_FLOOR_SUN_OBJ) is sun_g2
+    assert sun_g1.light_linking.receiver_collection is None
+    assert sun_g2.light_linking.receiver_collection is not None
+
+    # Replace gobo.data with unrelated user light -> NIGHT sync MUST NOT zero it!
+    user_light = bpy.data.lights.new("UserUnrelatedArea", type="AREA")
+    user_light.energy = 420.0
+    orig_managed_data = gb.data
+    gb.data = user_light
+    res_skip = sn.sync_caustic_lighting_controls(scene, preset="NIGHT", water_obj=w_g)
+    assert user_light.energy == 420.0, "NIGHT sync zeroed an unrelated user light!"
+    assert any("does not match" in w for w in res_skip["warnings"])
+    gb.data = orig_managed_data
+    bpy.data.lights.remove(user_light)
+
+    # Failed atomic gobo rebuild must NOT count in updated_rigs!
+    orig_build_gobo = sn.build_or_update_gobo_light
+    def _boom_gobo(*a, **kw):
+        raise RuntimeError("injected gobo rebuild failure")
+    sn.build_or_update_gobo_light = _boom_gobo
+    try:
+        res_fail = sn.sync_caustic_lighting_controls(
+            scene, preset="DAY", water_obj=w_g, sun_dir=(-0.6, 0.3, -0.74)
+        )
+        assert res_fail["updated_rigs"] == 0, f"Failed rebuild counted in updated_rigs: {res_fail}"
+        assert len(res_fail["failed_rebuilds"]) == 1
+    finally:
+        sn.build_or_update_gobo_light = orig_build_gobo
+
+    # MULTIPLE_SCATTERING sky texture detection
+    w_sky2 = bpy.data.worlds.new("MultiScatterWorld")
+    scene.world = w_sky2
+    nt_ws2 = sn._ensure_node_tree(w_sky2)
+    nt_ws2.nodes.clear()
+    out_ws2 = nt_ws2.nodes.new("ShaderNodeOutputWorld")
+    bg_ws2 = nt_ws2.nodes.new("ShaderNodeBackground")
+    sky_ws2 = nt_ws2.nodes.new("ShaderNodeTexSky")
+    sky_ws2.sky_type = "MULTIPLE_SCATTERING"
+    sky_ws2.sun_elevation = math.radians(6.0)
+    sky_ws2.sun_rotation = math.radians(45.0)
+    nt_ws2.links.new(sky_ws2.outputs["Color"], bg_ws2.inputs["Color"])
+    nt_ws2.links.new(bg_ws2.outputs["Background"], out_ws2.inputs["Surface"])
+    sun_g2.hide_render = True
+    res_ms = sn.sync_caustic_lighting_controls(scene, preset="AUTO", water_obj=w_g)
+    assert res_ms["effective_preset"] == "GOLDEN" and abs(res_ms["sun_elevation_deg"] - 6.0) < 0.05
+    own.detach_rig(w_g, scene=scene)
+    results["r1_gobo_energy_sun_guard_sky_ok"] = True
+
+    # 7g. High-density spray refresh (40000) & upstream Array trigger budget refusal,
+    #     and over-budget apply leaves prior water/Subsurf/material state 100% unchanged!
+    scene = reset_scene()
+    w_sp = make_plane("WaterSprayBudget", size=20.0, loc=(0, 0, 0.0))
+    orig_w_sp_mat = bpy.data.materials.new("M_OrigWaterBudget")
+    sn._ensure_node_tree(orig_w_sp_mat)
+    w_sp.data.materials.append(orig_w_sp_mat)
+    fm_img_sp = sn.load_or_refresh_exr_sequence("test_foam_budget", f7, start_frame=1, num_frames=2, is_loop=True, kind="foam")
+    # 20x20=400 m^2 * 40000 / 24 = 666,667 > 500,000; first build with valid density 2400:
+    sp_mod = gn.build_gn_spray_rig(
+        w_sp, foam_img=fm_img_sp, cx=0.0, cy=0.0, domain_size_m=20.0, spray_density=2400.0
+    )
+    # Manually crank Spray Density to 40000 on modifier via Blender 5.2 API:
+    sd_ident = next(it.identifier for it in sp_mod.node_group.interface.items_tree if it.in_out == "INPUT" and it.name == "Spray Density")
+    getattr(sp_mod.properties.inputs, sd_ident).value = 40000.0
+    refused_density = False
+    try:
+        sn.apply_water_caustic_rig(
+            scene, w_sp, None,
+            height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+            foam_pattern_first=f7, foam_used=True,
+            start_frame=1, num_frames=2, domain_size_m=20.0, depth_m=1.0,
+            use_true_displacement=True, projection_mode="SHADER_PROJECTION",
+            apply_h3_cycles_preset=False,
+        )
+    except ValueError as exc:
+        refused_density = "budget exceeded" in str(exc).lower()
+    assert refused_density, "High-density spray refresh (40000) did not trigger budget refusal!"
+    assert w_sp.active_material is orig_w_sp_mat, "Over-budget apply mutated water material!"
+    assert own.find_managed_subsurf_modifier(w_sp) is None, "Over-budget apply added HoY_Water_Subsurf!"
+
+    # Upstream Array modifier multiplying area past budget (even at default 2400 density!).
+    getattr(sp_mod.properties.inputs, sd_ident).value = 2400.0
+    arr_mod = w_sp.modifiers.new("UpstreamArray", type="ARRAY")
+    arr_mod.count = 20  # 20 * 400 m^2 = 8000 m^2 * 2400 / 24 = 800,000 > 500,000!
+    w_sp.modifiers.move(w_sp.modifiers.find(arr_mod.name), 0)
+    refused_array = False
+    try:
+        sn.apply_water_caustic_rig(
+            scene, w_sp, None,
+            height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+            foam_pattern_first=f7, foam_used=True,
+            start_frame=1, num_frames=2, domain_size_m=20.0, depth_m=1.0,
+            use_true_displacement=True, projection_mode="SHADER_PROJECTION",
+            apply_h3_cycles_preset=False,
+        )
+    except ValueError as exc:
+        refused_array = "budget exceeded" in str(exc).lower()
+    assert refused_array, "Upstream Array modifier did not trigger spray budget refusal!"
+    assert w_sp.active_material is orig_w_sp_mat
+    assert own.find_managed_subsurf_modifier(w_sp) is None
+    results["r1_spray_budget_preflight_ok"] = True
+
+    # 7h. Injected exception on 2nd BSDF insertion & slot assignment rolls back cleanly with 0 leaked copies.
+    scene = reset_scene()
+    w_tx = make_plane("WaterTx", size=4.0, loc=(0, 0, 0.0))
+    f_tx = make_plane("FloorTx", size=4.0, loc=(0, 0, -1.0))
+    dry_tx = make_cube("DryTx", size=0.5, loc=(6, 0, 1))
+    m_2b = bpy.data.materials.new("M_TwoBSDF")
+    nt_2b = sn._ensure_node_tree(m_2b)
+    nt_2b.nodes.clear()
+    out_2b = nt_2b.nodes.new("ShaderNodeOutputMaterial")
+    mix_2b = nt_2b.nodes.new("ShaderNodeMixShader")
+    b1 = nt_2b.nodes.new("ShaderNodeBsdfPrincipled")
+    b1.inputs["Base Color"].default_value = (0.1, 0.2, 0.3, 1.0)
+    b2 = nt_2b.nodes.new("ShaderNodeBsdfDiffuse")
+    b2.inputs["Color"].default_value = (0.7, 0.8, 0.9, 1.0)
+    nt_2b.links.new(b1.outputs["BSDF"], mix_2b.inputs[1])
+    nt_2b.links.new(b2.outputs["BSDF"], mix_2b.inputs[2])
+    nt_2b.links.new(mix_2b.outputs["Shader"], out_2b.inputs["Surface"])
+    f_tx.data.materials.append(m_2b)
+    dry_tx.data.materials.append(m_2b)
+    orig_find_targets = cs.find_active_surface_bsdf_targets
+    orig_splice_one = cs.splice_caustics_into_material
+    # Part 1: Inject exception on 2nd BSDF node insertion inside splice_caustics_into_material!
+    def _wrap_nodes_new_fail_2nd(nt_obj):
+        real_new = nt_obj.nodes.new
+        cnt = {"grp": 0}
+        def _fake_new(bl_idname):
+            if bl_idname == "ShaderNodeGroup":
+                cnt["grp"] += 1
+                if cnt["grp"] == 2:
+                    raise RuntimeError("injected 2nd BSDF insertion failure")
+            return real_new(bl_idname)
+        return real_new, _fake_new
+
+    m_2b_solo = bpy.data.materials.new("M_TwoBSDF_Solo")
+    nt_2bs = sn._ensure_node_tree(m_2b_solo)
+    nt_2bs.nodes.clear()
+    o_2bs = nt_2bs.nodes.new("ShaderNodeOutputMaterial")
+    mx_2bs = nt_2bs.nodes.new("ShaderNodeMixShader")
+    bs1 = nt_2bs.nodes.new("ShaderNodeBsdfPrincipled")
+    bs1.inputs["Base Color"].default_value = (0.11, 0.22, 0.33, 1.0)
+    bs2 = nt_2bs.nodes.new("ShaderNodeBsdfDiffuse")
+    bs2.inputs["Color"].default_value = (0.77, 0.88, 0.99, 1.0)
+    nt_2bs.links.new(bs1.outputs["BSDF"], mx_2bs.inputs[1])
+    nt_2bs.links.new(bs2.outputs["BSDF"], mx_2bs.inputs[2])
+    nt_2bs.links.new(mx_2bs.outputs["Shader"], o_2bs.inputs["Surface"])
+    # Wrap _find_existing_splice_upstream on the 2nd BSDF call to raise mid-loop.
+    orig_find_existing = cs._find_existing_splice_upstream
+    fe_cnt = {"n": 0}
+    def _boom_on_2nd_bsdf(sock, rid):
+        fe_cnt["n"] += 1
+        if fe_cnt["n"] == 2:
+            raise RuntimeError("injected 2nd BSDF insertion failure")
+        return orig_find_existing(sock, rid)
+    cs._find_existing_splice_upstream = _boom_on_2nd_bsdf
+    dummy_ng = bpy.data.node_groups.new("DummySpliceForRollback", "ShaderNodeTree")
+    dummy_ng.interface.new_socket("Base Color", in_out="INPUT", socket_type="NodeSocketColor")
+    dummy_ng.interface.new_socket("Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    try:
+        bsdf2_failed = False
+        try:
+            cs.splice_caustics_into_material(m_2b_solo, dummy_ng, rig_id="deadbeef1234", owner_obj=w_tx)
+        except RuntimeError:
+            bsdf2_failed = True
+        assert bsdf2_failed
+    finally:
+        cs._find_existing_splice_upstream = orig_find_existing
+        bpy.data.node_groups.remove(dummy_ng)
+    assert not any(n.get("hoy_water_caustic_splice") for n in nt_2bs.nodes), "Leaked 1st BSDF splice node on 2nd BSDF failure!"
+    assert not bs1.inputs["Base Color"].is_linked and not bs2.inputs["Color"].is_linked
+
+    # Part 2: Inject exception during isolated slot splice in full apply_water_caustic_rig!
+    def _fail_slot_splice(mat, splice_ng, *, rig_id, owner_obj):
+        raise RuntimeError("injected slot splice failure")
+    cs.splice_caustics_into_material = _fail_slot_splice
+    try:
+        tx_failed = False
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_tx, f_tx,
+                height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.0,
+                projection_mode="SHADER_PROJECTION", splice_into_existing_material=True,
+                apply_h3_cycles_preset=False,
+            )
+        except RuntimeError:
+            tx_failed = True
+        assert tx_failed
+    finally:
+        cs.splice_caustics_into_material = orig_splice_one
+    assert f_tx.active_material is m_2b, "Rollback did not restore f_tx material!"
+    assert not any(m.get("hoy_water_caustic_isolated_copy") for m in bpy.data.materials), "Leaked isolated copy on rollback!"
+    assert not any(n.get("hoy_water_caustic_splice") for n in m_2b.node_tree.nodes), "Leaked splice node on rollback!"
+    results["r1_tx_rollback_zero_leaks_ok"] = True
+
+    # 7i. Manual disconnect with edited constant color preserves that color on unsplice.
+    scene = reset_scene()
+    w_md = make_plane("WaterMD", size=4.0, loc=(0, 0, 0.0))
+    f_md = make_plane("FloorMD", size=4.0, loc=(0, 0, -1.0))
+    m_md = bpy.data.materials.new("M_ManDisc")
+    nt_md = sn._ensure_node_tree(m_md)
+    nt_md.nodes.clear()
+    out_md = nt_md.nodes.new("ShaderNodeOutputMaterial")
+    bsdf_md = nt_md.nodes.new("ShaderNodeBsdfPrincipled")
+    rgb_md = nt_md.nodes.new("ShaderNodeRGB")
+    rgb_md.outputs[0].default_value = (0.1, 0.1, 0.1, 1.0)
+    nt_md.links.new(rgb_md.outputs[0], bsdf_md.inputs["Base Color"])
+    nt_md.links.new(bsdf_md.outputs["BSDF"], out_md.inputs["Surface"])
+    f_md.data.materials.append(m_md)
+    sn.apply_water_caustic_rig(
+        scene, w_md, f_md,
+        height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.0,
+        projection_mode="SHADER_PROJECTION", splice_into_existing_material=True,
+        apply_h3_cycles_preset=False,
+    )
+    sp_md = [n for n in nt_md.nodes if n.get("hoy_water_caustic_splice")][0]
+    nt_md.links.remove(sp_md.inputs["Base Color"].links[0])
+    sp_md.inputs["Base Color"].default_value = (0.85, 0.25, 0.15, 1.0)
+    det_md = own.detach_rig(w_md, scene=scene)
+    assert any("manually disconnected" in w for w in det_md["warnings"])
+    col_after = tuple(round(float(c), 3) for c in bsdf_md.inputs["Base Color"].default_value[:3])
+    assert col_after == (0.85, 0.25, 0.15), f"Edited constant lost on manual disconnect: {col_after}"
+    results["r1_manual_disconnect_const_ok"] = True
+
+    # 7j. Secondary bathymetry hash mismatch rejected; secondary IOR drives Shift2_X/Y.
+    scene = reset_scene()
+    s1_h = tmp / "sec_h1"
+    s2_h = tmp / "sec_h2"
+    m_h1 = make_manifest(s1_h, gen_id="gh1", res=16, depth_m=1.5, bathymetry_used=True)
+    m_h2 = make_manifest(s2_h, gen_id="gh2", res=16, depth_m=1.5, bathymetry_used=True)
+    m_h1["files"]["bathymetry_sha256"] = "a" * 64
+    m_h2["files"]["bathymetry_sha256"] = "b" * 64
+    stamp_seq_exrs(s1_h, m_h1, (2.0, 2.2))
+    stamp_seq_exrs(s2_h, m_h2, (4.0, 4.4))
+    w_sh = make_plane("WaterSH", size=4.0, loc=(0, 0, 0.0))
+    f_sh = make_plane("FloorSH", size=4.0, loc=(0, 0, -1.5))
+    sha_rejected = False
+    try:
+        sn.apply_water_caustic_rig(
+            scene, w_sh, f_sh,
+            height_pattern_first=s1_h / "height_0001.exr",
+            normal_pattern_first=s1_h / "normal_0001.exr",
+            caustics_pattern_first=s1_h / "caustics_0001.exr",
+            manifest=m_h1, seq_dir=s1_h,
+            secondary_manifest=m_h2, secondary_seq_dir=s2_h,
+            projection_mode="SHADER_PROJECTION", apply_h3_cycles_preset=False,
+        )
+    except ValueError as exc:
+        sha_rejected = "bathymetry_sha256" in str(exc)
+    assert sha_rejected, "Secondary bathymetry_sha256 mismatch must be rejected!"
+
+    # Secondary IOR drives Shift2_X/Y
+    s1_ior = tmp / "sec_i1"
+    s2_ior = tmp / "sec_i2"
+    m_i1 = make_manifest(s1_ior, gen_id="gi1", res=16, depth_m=1.5, bathymetry_used=False, sun_dir=(0.4, -0.2, -0.894))
+    m_i2 = make_manifest(s2_ior, gen_id="gi2", res=16, depth_m=1.5, bathymetry_used=False, sun_dir=(0.4, -0.2, -0.894))
+    m_i1["config"]["ior"] = 1.333
+    m_i2["config"]["ior"] = 1.80
+    stamp_seq_exrs(s1_ior, m_i1, (2.0, 2.2))
+    stamp_seq_exrs(s2_ior, m_i2, (4.0, 4.4))
+    m_fi = bpy.data.materials.new("M_SecIOR")
+    sn._ensure_node_tree(m_fi)
+    f_sh.data.materials.append(m_fi)
+    r_ior = sn.apply_water_caustic_rig(
+        scene, w_sh, f_sh,
+        height_pattern_first=s1_ior / "height_0001.exr",
+        normal_pattern_first=s1_ior / "normal_0001.exr",
+        caustics_pattern_first=s1_ior / "caustics_0001.exr",
+        manifest=m_i1, seq_dir=s1_ior,
+        secondary_manifest=m_i2, secondary_seq_dir=s2_ior,
+        projection_mode="SHADER_PROJECTION", splice_into_existing_material=True,
+        apply_h3_cycles_preset=False,
+    )
+    sp_ior_ng = bpy.data.node_groups[f"HoY_CausticSplice_{r_ior['rig_id'][:8]}"]
+    sh1x = sp_ior_ng.nodes[sn.NODE_CAUSTIC_SHIFT_X].outputs[0].default_value
+    sh2x = sp_ior_ng.nodes[sn.NODE_CAUSTIC_SHIFT2_X].outputs[0].default_value
+    assert abs(sh2x) < abs(sh1x) - 0.05, f"Higher secondary IOR did not reduce refraction shift: sh1x={sh1x}, sh2x={sh2x}"
+    own.detach_rig(w_sh, scene=scene)
+    results["r1_secondary_sha_and_ior_ok"] = True
+
+    # 7k. Offshore fade on oversized floor in gobo mode falls back to SHADER_PROJECTION;
+    #     within-bounds gobo has smoothstep radial fade.
+    scene = reset_scene()
+    w_fd = make_plane("WaterFD", size=4.0, loc=(0, 0, 0.0))
+    f_big = make_plane("FloorBig", size=40.0, loc=(0, 0, -1.5))
+    f_small = make_plane("FloorSmall", size=4.0, loc=(0, 0, -1.5))
+    s_fd = bpy.data.lights.new("SunFD", type="SUN")
+    sun_fd = bpy.data.objects.new("SunFD", s_fd)
+    sun_fd.rotation_euler = (math.radians(30.0), 0.0, 0.0)
+    scene.collection.objects.link(sun_fd)
+    r_fb = sn.apply_water_caustic_rig(
+        scene, w_fd, f_big,
+        height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_fd, projection_mode="GOBO_PLUS_ABSORPTION",
+        offshore_fade_start_m=2.0, offshore_fade_end_m=5.0,
+        apply_h3_cycles_preset=False,
+    )
+    assert r_fb["effective_projection_mode"] == "SHADER_PROJECTION"
+    assert any("offshore_fade_end_m" in w for w in r_fb["warnings"])
+    own.detach_rig(w_fd, scene=scene)
+
+    r_fs = sn.apply_water_caustic_rig(
+        scene, w_fd, f_small,
+        height_pattern_first=h7, normal_pattern_first=n7, caustics_pattern_first=c7,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_fd, projection_mode="GOBO_PLUS_ABSORPTION",
+        offshore_fade_start_m=1.5, offshore_fade_end_m=3.0,
+        apply_h3_cycles_preset=False,
+    )
+    assert r_fs["effective_projection_mode"] == "GOBO_PLUS_ABSORPTION"
+    g_nt = r_fs["gobo_obj"].data.node_tree
+    assert any(n.type == "MAP_RANGE" and n.interpolation_type == "SMOOTHSTEP" and n.clamp for n in g_nt.nodes), \
+        "Within-bounds gobo missing smoothstep radial offshore fade!"
+    own.detach_rig(w_fd, scene=scene)
+    results["r1_gobo_offshore_fade_ok"] = True
+
 # Ensure zero use_nodes deprecation warnings!
 use_nodes_warns = [w for w in captured_warnings if "use_nodes" in w]
 assert not use_nodes_warns, f"Unexpected use_nodes warnings: {use_nodes_warns}"

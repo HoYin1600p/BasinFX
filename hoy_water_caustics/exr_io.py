@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
+import stat
+import tempfile
 import time
 import uuid
 import warnings
@@ -297,23 +300,26 @@ def _load_bathymetry_exr_internal(
     path: str | Path,
     expected_resolution: int,
     warn_list: list[str] | None = None,
+    *,
+    display_path: str | Path | None = None,
 ) -> np.ndarray:
     if isinstance(expected_resolution, bool) or not isinstance(expected_resolution, int) or expected_resolution <= 0:
         raise ExrIOError(f"expected_resolution must be a positive int, got {expected_resolution!r}")
 
     src = Path(path)
+    label = Path(display_path) if display_path is not None else src
     if not src.exists():
-        raise ExrIOError(f"Bathymetry EXR file does not exist: {src}")
+        raise ExrIOError(f"Bathymetry EXR file does not exist: {label}")
 
     inp = oiio.ImageInput.open(str(src))
     if inp is None:
         err = oiio.geterror() or "ImageInput.open returned None"
-        raise ExrIOError(f"Failed to open bathymetry EXR {src}: {err}")
+        raise ExrIOError(f"Failed to open bathymetry EXR {label}: {err}")
     try:
         fmt_name = inp.format_name()
         if fmt_name != "openexr":
             raise ExrIOError(
-                f"Bathymetry file {src} must be OpenEXR format, got {fmt_name!r}"
+                f"Bathymetry file {label} must be OpenEXR format, got {fmt_name!r}"
             )
         spec = inp.spec()
         width = int(spec.width)
@@ -321,18 +327,18 @@ def _load_bathymetry_exr_internal(
         nchannels = int(spec.nchannels)
         if width != expected_resolution or height != expected_resolution:
             raise ExrIOError(
-                f"Bathymetry EXR {src} has dimensions {width}x{height}; "
+                f"Bathymetry EXR {label} has dimensions {width}x{height}; "
                 f"expected square {expected_resolution}x{expected_resolution}"
             )
         if nchannels not in (1, 3, 4):
             raise ExrIOError(
-                f"Bathymetry EXR {src} has unsupported channel count {nchannels}; "
+                f"Bathymetry EXR {label} has unsupported channel count {nchannels}; "
                 "expected 1, 3, or 4 channels"
             )
         data = inp.read_image(oiio.FLOAT)
         if data is None:
             err = inp.geterror() or oiio.geterror() or "read_image returned None"
-            raise ExrIOError(f"Failed to read bathymetry EXR pixels from {src}: {err}")
+            raise ExrIOError(f"Failed to read bathymetry EXR pixels from {label}: {err}")
     finally:
         inp.close()
 
@@ -343,7 +349,7 @@ def _load_bathymetry_exr_internal(
         depth = arr[:, :, 0]
     elif arr.ndim == 3 and arr.shape[2] in (3, 4):
         msg = (
-            f"Bathymetry EXR {src} has {arr.shape[2]} channels; "
+            f"Bathymetry EXR {label} has {arr.shape[2]} channels; "
             "using channel 0 as downward rest depth (meters)"
         )
         warnings.warn(msg, UserWarning, stacklevel=3)
@@ -352,20 +358,92 @@ def _load_bathymetry_exr_internal(
         depth = arr[:, :, 0]
     else:
         raise ExrIOError(
-            f"Bathymetry EXR {src} has unsupported array shape {arr.shape}; "
+            f"Bathymetry EXR {label} has unsupported array shape {arr.shape}; "
             "expected 1, 3, or 4 channels"
         )
 
     depth = np.ascontiguousarray(depth, dtype=np.float32)
     if not bool(np.all(np.isfinite(depth))):
-        raise ExrIOError(f"Bathymetry EXR {src} contains NaN or Inf values")
+        raise ExrIOError(f"Bathymetry EXR {label} contains NaN or Inf values")
     min_val = float(np.min(depth))
     if min_val < 0.0:
         raise ExrIOError(
-            f"Bathymetry EXR {src} contains negative rest depth (min={min_val}); "
+            f"Bathymetry EXR {label} contains negative rest depth (min={min_val}); "
             "convention requires downward depth D >= 0.0 m"
         )
     return depth
+
+
+def _snapshot_hash_and_load_bathymetry_exr(
+    path: str | Path,
+    expected_resolution: int,
+    *,
+    expected_sha256: str | None = None,
+    warn_list: list[str] | None = None,
+) -> tuple[np.ndarray, str]:
+    """Read bathymetry EXR once into a private temp snapshot, hash those exact bytes, and decode it."""
+    src = Path(path)
+    try:
+        st_before = os.stat(src)
+    except FileNotFoundError as exc:
+        raise ExrIOError(f"Bathymetry EXR file does not exist: {src}") from exc
+    except OSError as exc:
+        raise ExrIOError(f"Cannot stat bathymetry EXR {src}: {exc}") from exc
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ExrIOError(f"Bathymetry EXR path is not a regular file: {src}")
+
+    tmp_path: Path | None = None
+    digest = hashlib.sha256()
+    total_bytes = 0
+    try:
+        with open(src, "rb") as fh:
+            st_open = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st_open.st_mode):
+                raise ExrIOError(f"Bathymetry EXR path is not a regular file: {src}")
+            sig_open = (st_open.st_size, st_open.st_mtime_ns, st_open.st_ino)
+
+            with tempfile.NamedTemporaryFile(
+                prefix="hoy_bathy_",
+                suffix=".exr",
+                delete=False,
+            ) as tmp_fh:
+                tmp_path = Path(tmp_fh.name)
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    tmp_fh.write(chunk)
+                    total_bytes += len(chunk)
+
+            st_after = os.fstat(fh.fileno())
+            sig_after = (st_after.st_size, st_after.st_mtime_ns, st_after.st_ino)
+            if sig_after != sig_open or total_bytes != st_open.st_size:
+                raise ExrIOError(f"Bathymetry EXR file changed while reading snapshot: {src}")
+
+        digest_hex = digest.hexdigest()
+        if expected_sha256 is not None and digest_hex != expected_sha256:
+            raise ConfigValidationError(
+                f"Bathymetry SHA-256 mismatch: source manifest expects {expected_sha256}, "
+                f"got {digest_hex}."
+            )
+        depth = _load_bathymetry_exr_internal(
+            tmp_path,
+            expected_resolution,
+            warn_list=warn_list,
+            display_path=src,
+        )
+        return depth, digest_hex
+    except (ExrIOError, ConfigValidationError):
+        raise
+    except OSError as exc:
+        raise ExrIOError(f"Failed to read bathymetry EXR {src}: {exc}") from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def load_bathymetry_exr(path: str | Path, expected_resolution: int) -> np.ndarray:
@@ -491,8 +569,7 @@ class BakeSession:
         self._bathy_accel = None
         self._bathymetry_sha256: str | None = None
         if self._bathymetry_path is not None:
-            self._bathymetry_sha256 = compute_file_sha256(self._bathymetry_path)
-            bathy_arr = _load_bathymetry_exr_internal(
+            bathy_arr, self._bathymetry_sha256 = _snapshot_hash_and_load_bathymetry_exr(
                 self._bathymetry_path,
                 config.resolution,
                 warn_list=self._warnings,
@@ -1111,12 +1188,14 @@ def _read_relight_exr_strict(
     *,
     expected_resolution: int,
     expected_channels: int,
+    expected_channel_names: tuple[str, ...] | None = None,
     expected_gen_id: str,
     expected_kind: str,
     expected_frame: int | None,
 ) -> np.ndarray:
     """Read and strictly validate a source EXR frame for relighting; closes handle before return."""
-    import stat
+    if expected_channel_names is None:
+        expected_channel_names = ("Y",) if expected_channels == 1 else ("R", "G", "B")
 
     st = lstat_no_blocked_reparse(path)
     if st is None or not stat.S_ISREG(st.st_mode):
@@ -1145,6 +1224,12 @@ def _read_relight_exr_strict(
             raise OutputDirectoryUnsafeError(
                 f"Source EXR {path} has {nchannels} channel(s); expected {expected_channels}"
             )
+        ch_names = tuple(spec.channelnames)
+        if ch_names != expected_channel_names:
+            raise OutputDirectoryUnsafeError(
+                f"Source EXR channel names mismatch for {path}: "
+                f"expected {expected_channel_names!r}, got {ch_names!r}"
+            )
         actual_gen = spec.get_string_attribute("hoy:generation_id")
         if actual_gen != expected_gen_id:
             raise OutputDirectoryUnsafeError(
@@ -1152,14 +1237,28 @@ def _read_relight_exr_strict(
                 f"expected hoy:generation_id={expected_gen_id!r}, got {actual_gen!r}"
             )
         actual_kind = spec.get_string_attribute("hoy:channel_kind")
-        if actual_kind and actual_kind != expected_kind:
+        if actual_kind != expected_kind:
             raise OutputDirectoryUnsafeError(
                 f"Source EXR channel kind mismatch for {path}: "
                 f"expected {expected_kind!r}, got {actual_kind!r}"
             )
         if expected_frame is not None:
-            raw_frame = spec.getattribute("hoy:frame")
-            if raw_frame is not None and (isinstance(raw_frame, bool) or int(raw_frame) != int(expected_frame)):
+            frame_param = next(
+                (p for p in spec.extra_attribs if p.name == "hoy:frame"),
+                None,
+            )
+            if frame_param is None or frame_param.type != oiio.INT:
+                got_desc = (
+                    "missing"
+                    if frame_param is None
+                    else f"{frame_param.value!r} ({frame_param.type})"
+                )
+                raise OutputDirectoryUnsafeError(
+                    f"Source EXR {path} missing integer hoy:frame attribute "
+                    f"(expected {expected_frame}, got {got_desc})"
+                )
+            raw_frame = frame_param.value
+            if isinstance(raw_frame, bool) or not isinstance(raw_frame, int) or raw_frame != int(expected_frame):
                 raise OutputDirectoryUnsafeError(
                     f"Source EXR frame mismatch for {path}: "
                     f"expected hoy:frame={expected_frame}, got {raw_frame!r}"
@@ -1378,23 +1477,18 @@ class RelightSession:
         self._bathy_accel = None
         self._bathymetry_sha256: str | None = None
         if src_bathy_used and self._bathymetry_path is not None:
-            self._bathymetry_sha256 = compute_file_sha256(self._bathymetry_path)
             src_bathy_sha = src_files.get("bathymetry_sha256")
+            bathy_arr, self._bathymetry_sha256 = _snapshot_hash_and_load_bathymetry_exr(
+                self._bathymetry_path,
+                self._config.resolution,
+                expected_sha256=src_bathy_sha,
+                warn_list=self._warnings,
+            )
             if src_bathy_sha is None:
                 self._warnings.append(
                     "Source manifest has no bathymetry_sha256 (legacy v0.1.0 bake); "
                     "cannot verify bathymetry content identity."
                 )
-            elif self._bathymetry_sha256 != src_bathy_sha:
-                raise ConfigValidationError(
-                    f"Bathymetry SHA-256 mismatch: source manifest expects {src_bathy_sha}, "
-                    f"got {self._bathymetry_sha256}."
-                )
-            bathy_arr = _load_bathymetry_exr_internal(
-                self._bathymetry_path,
-                self._config.resolution,
-                warn_list=self._warnings,
-            )
             self._bathy_accel = prepare_bathymetry(bathy_arr, self._config.mode)
 
         self._src_surf_used: bool = src_surf_used
@@ -1426,6 +1520,7 @@ class RelightSession:
             manifest_validator=validate_existing_manifest,
         )
         self._src_lock_fh: BinaryIO | None = None
+        self._src_manifest_stat: tuple[int, int, int, int] | None = None
 
         self._state: str = "NEW"
         self._stage_label: str = "Ready"
@@ -1502,18 +1597,47 @@ class RelightSession:
         if self._completed_units >= self._total_units:
             self._total_units = self._completed_units + 1
 
+    @staticmethod
+    def _manifest_stat_sig(manifest_path: Path) -> tuple[int, int, int, int]:
+        st = lstat_no_blocked_reparse(manifest_path)
+        if st is None or not stat.S_ISREG(st.st_mode):
+            raise OutputDirectoryUnsafeError(
+                f"Relight source manifest is missing or not a regular file: {manifest_path}"
+            )
+        return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
     def _revalidate_source_manifest(self) -> None:
         cur_id = dir_identity(self._src_dir)
         if cur_id != self._src_dir_id:
             raise OutputDirectoryUnsafeError(
                 f"Relight source directory identity changed: {self._src_dir}"
             )
-        cur_manifest = read_and_validate_manifest_file(self._src_dir / "manifest.json")
+        manifest_path = self._src_dir / "manifest.json"
+        sig_before = self._manifest_stat_sig(manifest_path)
+        cur_manifest = read_and_validate_manifest_file(manifest_path)
         if str(cur_manifest["generation_id"]) != self._src_gen_id:
             raise OutputDirectoryUnsafeError(
                 f"Relight source generation_id changed: expected {self._src_gen_id!r}, "
                 f"got {cur_manifest['generation_id']!r}"
             )
+        sig_after = self._manifest_stat_sig(manifest_path)
+        if sig_after != sig_before:
+            raise OutputDirectoryUnsafeError(
+                f"Relight source manifest changed during validation: {manifest_path}"
+            )
+        self._src_manifest_stat = sig_after
+
+    def _check_source_manifest_unchanged(self) -> None:
+        """Cheap per-frame source change detection; falls back to full validation on stat change."""
+        cur_id = dir_identity(self._src_dir)
+        if cur_id != self._src_dir_id:
+            raise OutputDirectoryUnsafeError(
+                f"Relight source directory identity changed: {self._src_dir}"
+            )
+        manifest_path = self._src_dir / "manifest.json"
+        cur_sig = self._manifest_stat_sig(manifest_path)
+        if self._src_manifest_stat is None or cur_sig != self._src_manifest_stat:
+            self._revalidate_source_manifest()
 
     def _complete_frame(self, frame_num: int, frame_offset: int) -> None:
         assert self._cur_height is not None and self._cur_optics is not None
@@ -1616,6 +1740,7 @@ class RelightSession:
                             self._src_dir / SURFACE_HEIGHT_FILENAME,
                             expected_resolution=self._config.resolution,
                             expected_channels=1,
+                            expected_channel_names=("Y",),
                             expected_gen_id=self._src_gen_id,
                             expected_kind="surface_height",
                             expected_frame=None,
@@ -1631,11 +1756,12 @@ class RelightSession:
 
             if self._state == "READ":
                 frame_num = self._config.start_frame + self._frame_offset
-                self._revalidate_source_manifest()
+                self._check_source_manifest_unchanged()
                 h_arr = _read_relight_exr_strict(
                     self._src_dir / (HEIGHT_PATTERN % frame_num),
                     expected_resolution=self._config.resolution,
                     expected_channels=1,
+                    expected_channel_names=("Y",),
                     expected_gen_id=self._src_gen_id,
                     expected_kind="height",
                     expected_frame=frame_num,
@@ -1646,6 +1772,7 @@ class RelightSession:
                         self._src_dir / (FOAM_PATTERN % frame_num),
                         expected_resolution=self._config.resolution,
                         expected_channels=3,
+                        expected_channel_names=("R", "G", "B"),
                         expected_gen_id=self._src_gen_id,
                         expected_kind="foam",
                         expected_frame=frame_num,

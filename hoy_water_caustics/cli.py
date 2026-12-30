@@ -147,6 +147,11 @@ def _build_parser() -> _NonExitingArgumentParser:
         help="Optional soft-knee HDR caustic peak cap (>= 1.5, e.g. 12.0 for low grazing sun).",
     )
     p_bake.add_argument(
+        "--no-caustics-max-peak",
+        action="store_true",
+        help="Disable/clear any inherited caustics_max_peak soft-knee cap.",
+    )
+    p_bake.add_argument(
         "--grazing-blur-scale",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -277,7 +282,6 @@ _RELIGHT_DISALLOWED_FLAGS: tuple[tuple[str, str], ...] = (
     ("jet_amp", "--jet-amp"),
     ("jet_freq", "--jet-freq"),
     ("jet_phase", "--jet-phase"),
-    ("no_wake", "--no-wake"),
     ("wake_json", "--wake-json"),
     ("wake_radius", "--wake-radius"),
     ("wake_amp", "--wake-amp"),
@@ -333,6 +337,13 @@ def _apply_bake_overrides(base: dict[str, Any], args: argparse.Namespace) -> dic
         val = getattr(args, attr)
         if val is not None:
             cfg[key] = val
+
+    if args.caustics_max_peak is not None and args.no_caustics_max_peak:
+        raise ConfigValidationError(
+            "Cannot combine --caustics-max-peak with --no-caustics-max-peak."
+        )
+    if args.no_caustics_max_peak:
+        cfg["caustics_max_peak"] = None
 
     resolved_sun = _resolve_sun_dir_args(args)
     if resolved_sun is not None:
@@ -483,15 +494,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bad_flags: list[str] = []
                 for attr, flag in _RELIGHT_DISALLOWED_FLAGS:
                     val = getattr(args, attr)
-                    if isinstance(val, bool):
-                        if val:
+                    if val is not None:
+                        if val is False and flag.startswith("--"):
+                            bad_flags.append(f"--no-{flag[2:]}")
+                        else:
                             bad_flags.append(flag)
-                    elif val is not None:
-                        bad_flags.append(flag)
+                if args.no_wake:
+                    bad_flags.append("--no-wake")
                 if bad_flags:
                     raise ConfigValidationError(
                         f"Cannot combine --relight-from with wave/domain/emitter/config flag(s): "
                         f"{', '.join(bad_flags)}."
+                    )
+                if args.caustics_max_peak is not None and args.no_caustics_max_peak:
+                    raise ConfigValidationError(
+                        "Cannot combine --caustics-max-peak with --no-caustics-max-peak."
                     )
                 resolved_sun = _resolve_sun_dir_args(args)
                 relight_overrides: dict[str, Any] = {}
@@ -512,6 +529,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     val = getattr(args, attr)
                     if val is not None:
                         relight_overrides[key] = val
+                if args.no_caustics_max_peak:
+                    relight_overrides["caustics_max_peak"] = None
                 manifest = relight_sequence_from_dir(
                     args.relight_from,
                     args.out,

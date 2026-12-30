@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import stat
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -14,6 +15,7 @@ from typing import Any, Mapping, Sequence
 from .config import (
     CAUSTICS_PEAK_WARN_THRESHOLD,
     MAX_FRAMES,
+    ExrIOError,
     OutputDirectoryUnsafeError,
     ResourceEstimate,
     ResolvedStepping,
@@ -41,14 +43,38 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
 def compute_file_sha256(path: str | Path) -> str:
-    """Return lowercase hex SHA-256 digest of a regular file."""
+    """Return lowercase hex SHA-256 digest of a regular file, raising ExrIOError on I/O errors."""
+    src = Path(path)
+    try:
+        st_before = os.stat(src)
+    except OSError as exc:
+        raise ExrIOError(f"Cannot stat file for SHA-256: {src}: {exc}") from exc
+    if not stat.S_ISREG(st_before.st_mode):
+        raise ExrIOError(f"Path for SHA-256 is not a regular file: {src}")
+
     digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
+    total_bytes = 0
+    try:
+        with open(src, "rb") as fh:
+            st_open = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st_open.st_mode):
+                raise ExrIOError(f"Path for SHA-256 is not a regular file: {src}")
+            sig_open = (st_open.st_size, st_open.st_mtime_ns, st_open.st_ino)
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total_bytes += len(chunk)
+            st_after = os.fstat(fh.fileno())
+            sig_after = (st_after.st_size, st_after.st_mtime_ns, st_after.st_ino)
+    except ExrIOError:
+        raise
+    except OSError as exc:
+        raise ExrIOError(f"Failed to read file for SHA-256: {src}: {exc}") from exc
+
+    if sig_after != sig_open or total_bytes != st_open.st_size:
+        raise ExrIOError(f"File changed while computing SHA-256: {src}")
     return digest.hexdigest()
 
 

@@ -673,6 +673,7 @@ def build_caustic_splice_node_group(
     sun_dir_unit: Vector,
     secondary_sun_dir_unit: Vector | None = None,
     ior: float,
+    secondary_ior: float | None = None,
     start_frame: int,
     num_frames: int,
     is_loop: bool,
@@ -702,9 +703,12 @@ def build_caustic_splice_node_group(
     ng["hoy_water_bathymetry_used"] = bool(bathymetry_used)
     ng["hoy_water_projection_mode"] = str(projection_mode)
     ng["hoy_water_ior"] = float(ior)
+    eff_secondary_ior = float(ior) if secondary_ior is None else float(secondary_ior)
     ng["hoy_water_depth_m"] = float(depth_m)
     ng["hoy_water_shader_projection_enabled"] = bool(shader_projection_enabled)
     ng[_SPLICE_ABSORB_ONLY_PROP] = not bool(shader_projection_enabled)
+    if secondary_sun_dir_unit is not None or secondary_caustics_img is not None:
+        ng["hoy_water_secondary_ior"] = eff_secondary_ior
     if secondary_sun_dir_unit is not None:
         ng["hoy_water_secondary_sun_dir"] = [
             float(secondary_sun_dir_unit.x),
@@ -801,15 +805,7 @@ def build_caustic_splice_node_group(
     ng.links.new(v0_div.outputs["Value"], v0_add.inputs[0])
 
     spatial_sock = under_water.outputs["Value"]
-    if mode == "bounded" and not tile_world_xy:
-        in_bounds = sn._build_in_bounds_mask(
-            ng, u0_add.outputs["Value"], v0_add.outputs["Value"], location=(-620, -140)
-        )
-        sp_b = sn._new_math(ng, "MULTIPLY", location=(-160, -240))
-        ng.links.new(spatial_sock, sp_b.inputs[0])
-        ng.links.new(in_bounds, sp_b.inputs[1])
-        spatial_sock = sp_b.outputs["Value"]
-
+    caustic_base_spatial_sock = under_water.outputs["Value"]
     if _is_fade_active(offshore_fade_start_m, offshore_fade_end_m):
         fade_sock = build_offshore_fade_mask(
             ng,
@@ -821,10 +817,21 @@ def build_caustic_splice_node_group(
             offshore_fade_end_m,
             location=(-820, -400),
         )
-        sp_f = sn._new_math(ng, "MULTIPLY", location=(-40, -280))
-        ng.links.new(spatial_sock, sp_f.inputs[0])
+        sp_f = sn._new_math(ng, "MULTIPLY", location=(-160, -280))
+        ng.links.new(caustic_base_spatial_sock, sp_f.inputs[0])
         ng.links.new(fade_sock, sp_f.inputs[1])
-        spatial_sock = sp_f.outputs["Value"]
+        caustic_base_spatial_sock = sp_f.outputs["Value"]
+        spatial_sock = caustic_base_spatial_sock
+
+    # Keep unshifted (u0, v0) bounds mask for Beer-Lambert d_eff only.
+    if mode == "bounded" and not tile_world_xy:
+        in_bounds_0 = sn._build_in_bounds_mask(
+            ng, u0_add.outputs["Value"], v0_add.outputs["Value"], location=(-620, -140)
+        )
+        sp_b = sn._new_math(ng, "MULTIPLY", location=(-40, -240))
+        ng.links.new(spatial_sock, sp_b.inputs[0])
+        ng.links.new(in_bounds_0, sp_b.inputs[1])
+        spatial_sock = sp_b.outputs["Value"]
 
     # Depth d_eff = max(0, z_surf - P_z) * spatial_sock
     sub_d = sn._new_math(ng, "SUBTRACT", location=(-600, -420))
@@ -933,7 +940,7 @@ def build_caustic_splice_node_group(
         sx_slope = float(t0.x * inv_neg_tz)
         sy_slope = float(t0.y * inv_neg_tz)
         if secondary_sun_dir_unit is not None:
-            t1 = sn._refract_sun_dir_snell(secondary_sun_dir_unit, ior)
+            t1 = sn._refract_sun_dir_snell(secondary_sun_dir_unit, eff_secondary_ior)
             inv_neg_t1z = 1.0 / max(-t1.z, 1e-5)
             sx2_slope = float(t1.x * inv_neg_t1z)
             sy2_slope = float(t1.y * inv_neg_t1z)
@@ -995,9 +1002,9 @@ def build_caustic_splice_node_group(
         comb.location = (-120, 150 + y_off)
         ng.links.new(ua.outputs["Value"], comb.inputs["X"])
         ng.links.new(va.outputs["Value"], comb.inputs["Y"])
-        return comb.outputs["Vector"]
+        return comb.outputs["Vector"], ua.outputs["Value"], va.outputs["Value"]
 
-    uv1_sock = _build_shifted_uv(shx_node, shy_node, 220)
+    uv1_sock, u1_sock, v1_sock = _build_shifted_uv(shx_node, shy_node, 220)
 
     tex_c1 = ng.nodes.new("ShaderNodeTexImage")
     tex_c1.name = "HoY_CausticsSeq1"
@@ -1009,6 +1016,12 @@ def build_caustic_splice_node_group(
         tex_c1.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop
     )
     ng.links.new(uv1_sock, tex_c1.inputs["Vector"])
+
+    bounded_no_tile = (mode == "bounded" and not tile_world_xy)
+    in_bounds_1 = None
+    in_bounds_2 = None
+    if bounded_no_tile:
+        in_bounds_1 = sn._build_in_bounds_mask(ng, u1_sock, v1_sock, location=(-80, -80))
 
     if secondary_caustics_img is not None:
         shx2_node = ng.nodes.new("ShaderNodeValue")
@@ -1023,7 +1036,7 @@ def build_caustic_splice_node_group(
         shy2_node.location = (-960, 540)
         shy2_node.outputs[0].default_value = sy2_slope
 
-        uv2_sock = _build_shifted_uv(shx2_node, shy2_node, 520)
+        uv2_sock, u2_sock, v2_sock = _build_shifted_uv(shx2_node, shy2_node, 520)
 
         tex_c2 = ng.nodes.new("ShaderNodeTexImage")
         tex_c2.name = "HoY_CausticsSeq2"
@@ -1036,11 +1049,29 @@ def build_caustic_splice_node_group(
         )
         ng.links.new(uv2_sock, tex_c2.inputs["Vector"])
 
-        mix_seq = sn._new_mix_rgba(ng, location=(320, 540), clamp_factor=True)
+        c1_sock = tex_c1.outputs["Color"]
+        c2_sock = tex_c2.outputs["Color"]
+        if bounded_no_tile:
+            in_bounds_2 = sn._build_in_bounds_mask(ng, u2_sock, v2_sock, location=(-80, 920))
+            m1_gate = sn._new_mix_rgba(ng, location=(220, 420), clamp_factor=True)
+            m1_gate.clamp_result = False
+            ng.links.new(in_bounds_1, sn._sock_by_name_type(m1_gate.inputs, "Factor", "VALUE"))
+            sn._sock_by_name_type(m1_gate.inputs, "A", "RGBA").default_value = (1.0, 1.0, 1.0, 1.0)
+            ng.links.new(c1_sock, sn._sock_by_name_type(m1_gate.inputs, "B", "RGBA"))
+            c1_sock = sn._sock_by_name_type(m1_gate.outputs, "Result", "RGBA")
+
+            m2_gate = sn._new_mix_rgba(ng, location=(220, 720), clamp_factor=True)
+            m2_gate.clamp_result = False
+            ng.links.new(in_bounds_2, sn._sock_by_name_type(m2_gate.inputs, "Factor", "VALUE"))
+            sn._sock_by_name_type(m2_gate.inputs, "A", "RGBA").default_value = (1.0, 1.0, 1.0, 1.0)
+            ng.links.new(c2_sock, sn._sock_by_name_type(m2_gate.inputs, "B", "RGBA"))
+            c2_sock = sn._sock_by_name_type(m2_gate.outputs, "Result", "RGBA")
+
+        mix_seq = sn._new_mix_rgba(ng, location=(360, 540), clamp_factor=True)
         mix_seq.clamp_result = False
         ng.links.new(gm_node.outputs[0], sn._sock_by_name_type(mix_seq.inputs, "Factor", "VALUE"))
-        ng.links.new(tex_c1.outputs["Color"], sn._sock_by_name_type(mix_seq.inputs, "A", "RGBA"))
-        ng.links.new(tex_c2.outputs["Color"], sn._sock_by_name_type(mix_seq.inputs, "B", "RGBA"))
+        ng.links.new(c1_sock, sn._sock_by_name_type(mix_seq.inputs, "A", "RGBA"))
+        ng.links.new(c2_sock, sn._sock_by_name_type(mix_seq.inputs, "B", "RGBA"))
         c_seq_sock = sn._sock_by_name_type(mix_seq.outputs, "Result", "RGBA")
     else:
         c_seq_sock = tex_c1.outputs["Color"]
@@ -1052,14 +1083,28 @@ def build_caustic_splice_node_group(
     # Dry pixels (f_eff == 0) are guaranteed 100.0% (1, 1, 1).
     c_cam_sock = _build_camera_cap_and_diffuse_clamp(ng, c_pow_sock, pk_node, location=(420, 40))
 
-    # Focus ramp & effective strength
+    # Focus ramp & effective strength (gated by shifted UV bounds in bounded non-tiled mode).
+    caustic_spatial_sock = caustic_base_spatial_sock
+    if bounded_no_tile:
+        if in_bounds_2 is not None:
+            ib_any = sn._new_math(ng, "MAXIMUM", location=(120, -40), clamp=True)
+            ng.links.new(in_bounds_1, ib_any.inputs[0])
+            ng.links.new(in_bounds_2, ib_any.inputs[1])
+            caustic_ib = ib_any.outputs["Value"]
+        else:
+            caustic_ib = in_bounds_1
+        sp_c = sn._new_math(ng, "MULTIPLY", location=(180, -140))
+        ng.links.new(caustic_spatial_sock, sp_c.inputs[0])
+        ng.links.new(caustic_ib, sp_c.inputs[1])
+        caustic_spatial_sock = sp_c.outputs["Value"]
+
     div_f = sn._new_math(ng, "DIVIDE", location=(20, -240), clamp=True)
     div_f.inputs[1].default_value = max(0.05, 0.15 * float(depth_m))
     ng.links.new(d_raw.outputs["Value"], div_f.inputs[0])
 
     r_focus = sn._new_math(ng, "MULTIPLY", location=(180, -240))
     ng.links.new(div_f.outputs["Value"], r_focus.inputs[0])
-    ng.links.new(spatial_sock, r_focus.inputs[1])
+    ng.links.new(caustic_spatial_sock, r_focus.inputs[1])
 
     f_eff = sn._new_math(ng, "MULTIPLY", location=(340, -200))
     ng.links.new(cs_node.outputs[0], f_eff.inputs[0])
@@ -1112,44 +1157,93 @@ def splice_caustics_into_material(
         )
         return False, warnings
 
+    prev_mat_rig_id = mat.get(own_mod.KEY_MAT_SPLICE_RIG_ID)
+    prev_mat_owner = mat.get(own_mod.KEY_MAT_SPLICE_OWNER)
+    had_mat_rig_id = own_mod.KEY_MAT_SPLICE_RIG_ID in mat
+    had_mat_owner = own_mod.KEY_MAT_SPLICE_OWNER in mat
+    undo_actions: list[tuple] = []
     modified = False
-    for bsdf_node, color_sock in targets:
-        existing_grp = _find_existing_splice_upstream(color_sock, str(rig_id))
-        if existing_grp is not None:
-            existing_grp.node_tree = splice_ng
-            existing_grp[own_mod.KEY_WATER_OWNER_OBJ] = owner_obj
+    try:
+        for bsdf_node, color_sock in targets:
+            existing_grp = _find_existing_splice_upstream(color_sock, str(rig_id))
+            if existing_grp is not None:
+                undo_actions.append((
+                    "update",
+                    existing_grp,
+                    existing_grp.node_tree,
+                    existing_grp.get(own_mod.KEY_WATER_OWNER_OBJ),
+                    own_mod.KEY_WATER_OWNER_OBJ in existing_grp,
+                ))
+                existing_grp.node_tree = splice_ng
+                existing_grp[own_mod.KEY_WATER_OWNER_OBJ] = owner_obj
+                modified = True
+                continue
+
+            orig_links = [
+                lk for lk in list(color_sock.links)
+                if not getattr(lk, "is_muted", False) and getattr(lk, "is_valid", True) is not False
+            ]
+            prev_from_sock = orig_links[0].from_socket if orig_links else None
+            prev_rgba = tuple(float(c) for c in color_sock.default_value)
+
+            grp = nt.nodes.new("ShaderNodeGroup")
+            undo_actions.append(("insert", grp, color_sock, prev_from_sock, prev_rgba))
+            grp.name = f"HoY_CausticSplice_{str(rig_id)[:8]}"
+            grp.node_tree = splice_ng
+            grp[_SPLICE_NODE_PROP] = True
+            grp[own_mod.KEY_WATER_RIG_ID] = str(rig_id)
+            grp[own_mod.KEY_WATER_OWNER_OBJ] = owner_obj
+            loc = getattr(bsdf_node, "location", (0.0, 0.0))
+            grp.location = (loc[0] - 240.0, loc[1])
+
+            if prev_from_sock is not None:
+                grp[_SPLICE_ORIG_LINKED_PROP] = True
+                nt.links.new(prev_from_sock, grp.inputs["Base Color"])
+            else:
+                grp[_SPLICE_ORIG_LINKED_PROP] = False
+                grp[_SPLICE_ORIG_RGBA_PROP] = list(prev_rgba)
+                grp.inputs["Base Color"].default_value = prev_rgba
+
+            nt.links.new(grp.outputs["Color"], color_sock)
             modified = True
-            continue
 
-        grp = nt.nodes.new("ShaderNodeGroup")
-        grp.name = f"HoY_CausticSplice_{str(rig_id)[:8]}"
-        grp.node_tree = splice_ng
-        grp[_SPLICE_NODE_PROP] = True
-        grp[own_mod.KEY_WATER_RIG_ID] = str(rig_id)
-        grp[own_mod.KEY_WATER_OWNER_OBJ] = owner_obj
-        loc = getattr(bsdf_node, "location", (0.0, 0.0))
-        grp.location = (loc[0] - 240.0, loc[1])
-
-        orig_links = [
-            lk for lk in list(color_sock.links)
-            if not getattr(lk, "is_muted", False) and getattr(lk, "is_valid", True) is not False
-        ]
-        if orig_links:
-            src_sock = orig_links[0].from_socket
-            grp[_SPLICE_ORIG_LINKED_PROP] = True
-            nt.links.new(src_sock, grp.inputs["Base Color"])
-        else:
-            rgba = [float(c) for c in color_sock.default_value]
-            grp[_SPLICE_ORIG_LINKED_PROP] = False
-            grp[_SPLICE_ORIG_RGBA_PROP] = rgba
-            grp.inputs["Base Color"].default_value = tuple(rgba)
-
-        nt.links.new(grp.outputs["Color"], color_sock)
-        modified = True
-
-    if modified:
-        mat[own_mod.KEY_MAT_SPLICE_RIG_ID] = str(rig_id)
-        mat[own_mod.KEY_MAT_SPLICE_OWNER] = owner_obj
+        if modified:
+            mat[own_mod.KEY_MAT_SPLICE_RIG_ID] = str(rig_id)
+            mat[own_mod.KEY_MAT_SPLICE_OWNER] = owner_obj
+    except Exception:
+        for action in reversed(undo_actions):
+            try:
+                if action[0] == "insert":
+                    _kind, grp, color_sock, prev_from_sock, prev_rgba = action
+                    if prev_from_sock is not None:
+                        nt.links.new(prev_from_sock, color_sock)
+                    else:
+                        for lk in list(color_sock.links):
+                            if lk.from_node == grp:
+                                nt.links.remove(lk)
+                        try:
+                            color_sock.default_value = prev_rgba
+                        except (TypeError, ValueError):
+                            pass
+                    nt.nodes.remove(grp)
+                elif action[0] == "update":
+                    _kind, existing_grp, prev_ng, prev_owner, had_owner = action
+                    existing_grp.node_tree = prev_ng
+                    if had_owner:
+                        existing_grp[own_mod.KEY_WATER_OWNER_OBJ] = prev_owner
+                    elif own_mod.KEY_WATER_OWNER_OBJ in existing_grp:
+                        del existing_grp[own_mod.KEY_WATER_OWNER_OBJ]
+            except Exception:  # noqa: BLE001
+                pass
+        if had_mat_rig_id:
+            mat[own_mod.KEY_MAT_SPLICE_RIG_ID] = prev_mat_rig_id
+        elif own_mod.KEY_MAT_SPLICE_RIG_ID in mat:
+            del mat[own_mod.KEY_MAT_SPLICE_RIG_ID]
+        if had_mat_owner:
+            mat[own_mod.KEY_MAT_SPLICE_OWNER] = prev_mat_owner
+        elif own_mod.KEY_MAT_SPLICE_OWNER in mat:
+            del mat[own_mod.KEY_MAT_SPLICE_OWNER]
+        raise
     return modified, warnings
 
 
@@ -1211,7 +1305,7 @@ def unsplice_caustics_from_material(
             src_sock = in_links[0].from_socket
             for to_sock in downstream:
                 nt.links.new(src_sock, to_sock)
-        elif not orig_was_linked:
+        else:
             cur_rgba = (
                 tuple(float(c) for c in in_bc.default_value)
                 if in_bc is not None
@@ -1222,12 +1316,12 @@ def unsplice_caustics_from_material(
                     to_sock.default_value = cur_rgba
                 except (TypeError, ValueError):
                     pass
-        else:
-            # Was originally linked, but user manually disconnected Base Color input while spliced.
-            warnings.append(
-                f"Material '{mat.name}' splice group '{grp.name}' had its Base Color input "
-                "manually disconnected; removed splice without restoring stale link."
-            )
+            if orig_was_linked:
+                # Was originally linked, but user manually disconnected Base Color input while spliced.
+                warnings.append(
+                    f"Material '{mat.name}' splice group '{grp.name}' had its Base Color input "
+                    "manually disconnected; removed splice without restoring stale link."
+                )
 
         nt.nodes.remove(grp)
         removed_any = True
@@ -1279,18 +1373,23 @@ def resolve_canonical_water_source_material(water_obj):
     caustic_orig = water_obj.get(own_mod.KEY_WATER_ORIG_MAT)
     active = getattr(water_obj, "active_material", None)
 
+    candidates = []
     if own_mod.KEY_WATER_MANAGED_MAT in water_obj:
         if caustic_orig is copied_foam and foam_orig is not None:
-            return foam_orig
-        if caustic_orig is not None and caustic_orig is not copied_foam:
-            return caustic_orig
+            candidates.append(foam_orig)
+        elif caustic_orig is not None and caustic_orig is not copied_foam:
+            candidates.append(caustic_orig)
     if copied_foam is not None and active is copied_foam and foam_orig is not None:
-        return foam_orig
-    if active is not None and active is not copied_foam and _is_canonical_clean_water_source(active, water_obj):
-        return active
-    if foam_orig is not None and _is_canonical_clean_water_source(foam_orig, water_obj):
-        return foam_orig
-    return active
+        candidates.append(foam_orig)
+    if active is not None and active is not copied_foam:
+        candidates.append(active)
+    if foam_orig is not None:
+        candidates.append(foam_orig)
+
+    for cand in candidates:
+        if _is_canonical_clean_water_source(cand, water_obj):
+            return cand
+    return None
 
 
 def _find_water_normal_bsdfs(nt) -> list:
@@ -1750,6 +1849,11 @@ def _plan_receiver_assignments(
                     or (raw_mat not in in_place_done and _mat_used_outside_objects(raw_mat, spliced_objs))
                     or len(roles) > 1
                     or (raw_mat in water_mats)
+                    or (
+                        raw_mat not in in_place_done
+                        and raw_mat.get(own_mod.KEY_MAT_SPLICE_OWNER) not in (None, water_obj)
+                        and own_mod.is_obj_live(raw_mat.get(own_mod.KEY_MAT_SPLICE_OWNER))
+                    )
                 )
                 if not needs_iso:
                     own_mod.check_material_splice_conflict(raw_mat, water_obj, rig_id=rig_id)
@@ -1843,25 +1947,146 @@ def _isolate_object_slot_copy(obj, slot_idx: int, orig_mat, rig_id: str, owner_o
     copied = orig_mat.copy()
     copied.name = f"{orig_mat.name}_HoYCaustic_{str(rig_id)[:8]}"
     _strip_managed_tags(copied)
+    unsplice_caustics_from_material(copied, rig_id=None, owner_obj=None, check_owner=False)
     copied[own_mod.KEY_MAT_MANAGED] = True
     copied[own_mod.KEY_MAT_ISOLATED_COPY] = True
     copied[own_mod.KEY_WATER_RIG_ID] = str(rig_id)
 
+    prev_link = str(slot.link)
+    prev_mat = slot.material
     p = f"hoy_water_recv_s{existing_cnt}_"
-    obj[f"{p}idx"] = int(slot_idx)
-    obj[f"{p}link"] = str(slot.link)
-    obj[f"{p}was_empty"] = (slot.material is None)
-    obj[f"{p}orig_mat"] = orig_mat
-    obj[f"{p}copied_mat"] = copied
-    obj[f"{p}rig_id"] = str(rig_id)
-    obj[f"{p}owner_obj"] = owner_obj
-    obj[own_mod.KEY_RECV_SLOT_COUNT] = existing_cnt + 1
-    obj[own_mod.KEY_RECV_RIG_ID] = str(rig_id)
-    obj[own_mod.KEY_RECV_OWNER_OBJ] = owner_obj
+    try:
+        obj[f"{p}idx"] = int(slot_idx)
+        obj[f"{p}link"] = prev_link
+        obj[f"{p}was_empty"] = (prev_mat is None)
+        obj[f"{p}orig_mat"] = orig_mat
+        obj[f"{p}copied_mat"] = copied
+        obj[f"{p}rig_id"] = str(rig_id)
+        obj[f"{p}owner_obj"] = owner_obj
+        obj[own_mod.KEY_RECV_SLOT_COUNT] = existing_cnt + 1
+        obj[own_mod.KEY_RECV_RIG_ID] = str(rig_id)
+        obj[own_mod.KEY_RECV_OWNER_OBJ] = owner_obj
 
-    slot.link = "OBJECT"
-    slot.material = copied
+        slot.link = "OBJECT"
+        slot.material = copied
+    except Exception:
+        try:
+            slot.link = prev_link
+            slot.material = prev_mat
+        except Exception:  # noqa: BLE001
+            pass
+        for k in (
+            f"{p}idx",
+            f"{p}link",
+            f"{p}was_empty",
+            f"{p}orig_mat",
+            f"{p}copied_mat",
+            f"{p}rig_id",
+            f"{p}owner_obj",
+        ):
+            if k in obj:
+                del obj[k]
+        if existing_cnt > 0:
+            obj[own_mod.KEY_RECV_SLOT_COUNT] = existing_cnt
+        else:
+            for k in (own_mod.KEY_RECV_SLOT_COUNT, own_mod.KEY_RECV_RIG_ID, own_mod.KEY_RECV_OWNER_OBJ):
+                if k in obj:
+                    del obj[k]
+        try:
+            if copied.users == 0:
+                bpy.data.materials.remove(copied)
+        except ReferenceError:
+            pass
+        raise
     return copied, True
+
+
+def _restore_single_slot_copy(obj, slot_idx: int, copied_mat, rig_id: str, owner_obj) -> None:
+    """Restore ONLY the specified isolated receiver slot copy and purge copied_mat if unused."""
+    if obj is None:
+        return
+    rec_cnt = int(obj.get(own_mod.KEY_RECV_SLOT_COUNT, 0) or 0)
+    if rec_cnt <= 0:
+        return
+    kept_entries: list[dict] = []
+    for ri in range(rec_cnt):
+        p = f"hoy_water_recv_s{ri}_"
+        e_idx = int(obj.get(f"{p}idx", -1))
+        e_link = str(obj.get(f"{p}link", "DATA"))
+        e_was_empty = bool(obj.get(f"{p}was_empty", False))
+        e_orig = obj.get(f"{p}orig_mat")
+        e_copied = obj.get(f"{p}copied_mat")
+        e_rig = obj.get(f"{p}rig_id")
+        e_owner = obj.get(f"{p}owner_obj")
+
+        if (
+            e_idx == int(slot_idx)
+            and e_copied is copied_mat
+            and str(e_rig or "") == str(rig_id)
+            and e_owner is owner_obj
+        ):
+            if getattr(obj, "type", None) == "MESH" and 0 <= e_idx < len(obj.material_slots):
+                slot = obj.material_slots[e_idx]
+                if slot.material is e_copied:
+                    if e_was_empty:
+                        slot.material = None
+                        slot.link = e_link
+                    elif e_link == "OBJECT":
+                        slot.link = "OBJECT"
+                        slot.material = e_orig
+                    else:
+                        slot.material = None
+                        slot.link = "DATA"
+                        if getattr(obj.data, "users", 1) == 1:
+                            slot.material = e_orig
+                        else:
+                            data_mat = obj.data.materials[e_idx] if e_idx < len(obj.data.materials) else None
+                            if data_mat is not e_orig:
+                                slot.link = "OBJECT"
+                                slot.material = e_orig
+            continue
+
+        kept_entries.append({
+            "idx": e_idx,
+            "link": e_link,
+            "was_empty": e_was_empty,
+            "orig_mat": e_orig,
+            "copied_mat": e_copied,
+            "rig_id": e_rig,
+            "owner_obj": e_owner,
+        })
+
+    for ri in range(rec_cnt):
+        p = f"hoy_water_recv_s{ri}_"
+        for suf in ("idx", "link", "was_empty", "orig_mat", "copied_mat", "rig_id", "owner_obj"):
+            k = f"{p}{suf}"
+            if k in obj:
+                del obj[k]
+
+    if kept_entries:
+        for ni, ent in enumerate(kept_entries):
+            p = f"hoy_water_recv_s{ni}_"
+            obj[f"{p}idx"] = int(ent["idx"])
+            obj[f"{p}link"] = str(ent["link"])
+            obj[f"{p}was_empty"] = bool(ent["was_empty"])
+            obj[f"{p}orig_mat"] = ent["orig_mat"]
+            obj[f"{p}copied_mat"] = ent["copied_mat"]
+            obj[f"{p}rig_id"] = str(ent["rig_id"]) if ent["rig_id"] is not None else ""
+            obj[f"{p}owner_obj"] = ent["owner_obj"]
+        obj[own_mod.KEY_RECV_SLOT_COUNT] = len(kept_entries)
+        obj[own_mod.KEY_RECV_RIG_ID] = str(kept_entries[0]["rig_id"] or "")
+        obj[own_mod.KEY_RECV_OWNER_OBJ] = kept_entries[0]["owner_obj"]
+    else:
+        for k in (own_mod.KEY_RECV_RIG_ID, own_mod.KEY_RECV_OWNER_OBJ, own_mod.KEY_RECV_SLOT_COUNT):
+            if k in obj:
+                del obj[k]
+
+    if copied_mat is not None:
+        try:
+            if bool(copied_mat.get(own_mod.KEY_MAT_MANAGED)) and copied_mat.users == 0:
+                bpy.data.materials.remove(copied_mat)
+        except ReferenceError:
+            pass
 
 
 def apply_receiver_splices(
@@ -1875,17 +2100,22 @@ def apply_receiver_splices(
     target_materials,
     splice_ng_full,
     splice_ng_absorb,
+    assignments=None,
+    plan_warnings=None,
 ) -> tuple[int, list[str]]:
-    """Run read-only preflight, then splice materials with rollback on unexpected error."""
-    assignments, warnings = _plan_receiver_assignments(
-        water_obj=water_obj,
-        floor_obj=floor_obj,
-        splice_floor=splice_floor,
-        floor_shader_projection=floor_shader_projection,
-        receiver_collection=receiver_collection,
-        target_materials=target_materials,
-        rig_id=rig_id,
-    )
+    """Run read-only preflight (or reuse precomputed plan), then splice with rollback on error."""
+    if assignments is None:
+        assignments, warnings = _plan_receiver_assignments(
+            water_obj=water_obj,
+            floor_obj=floor_obj,
+            splice_floor=splice_floor,
+            floor_shader_projection=floor_shader_projection,
+            receiver_collection=receiver_collection,
+            target_materials=target_materials,
+            rig_id=rig_id,
+        )
+    else:
+        warnings = list(plan_warnings or ())
     if not assignments:
         return 0, warnings
 
@@ -1934,17 +2164,18 @@ def apply_receiver_splices(
                     modified_mats.append(copied)
                     spliced_count += 1
                 elif is_new:
-                    own_mod.restore_receiver_slots(obj, rig_id=rig_id, owner_obj=water_obj)
+                    _restore_single_slot_copy(obj, slot_idx, copied, rig_id, water_obj)
+                    created_copies.pop()
     except Exception:
-        # Roll back mutations made during this splice pass.
-        for mat in modified_mats:
+        # Roll back mutations made during this splice pass in reverse order and purge 0-user copies.
+        for mat in reversed(modified_mats):
             try:
                 unsplice_caustics_from_material(mat, rig_id=rig_id, owner_obj=water_obj, check_owner=True)
             except Exception:  # noqa: BLE001
                 pass
-        for obj, _s_idx, _copied in created_copies:
+        for obj, s_idx, copied in reversed(created_copies):
             try:
-                own_mod.restore_receiver_slots(obj, rig_id=rig_id, owner_obj=water_obj)
+                _restore_single_slot_copy(obj, s_idx, copied, rig_id, water_obj)
             except Exception:  # noqa: BLE001
                 pass
         raise

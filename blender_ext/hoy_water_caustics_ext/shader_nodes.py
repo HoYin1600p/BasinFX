@@ -26,7 +26,8 @@ NODE_CAUSTIC_CAMERA_MAX_PEAK = "HoY_Caustic_Camera_Max_Peak"
 NODE_ABSORPTION_RGB = "HoY_AbsorptionRGB"
 NODE_ABSORPTION_DENSITY = "HoY_AbsorptionDensity"
 MIN_GPU_SAFE_SPREAD_DEG = 0.25
-_MIN_NEG_SZ = 0.055
+_MIN_NEG_SZ = 0.05  # Matches hoy_water_caustics.config._MIN_SUN_NEG_Z (~2.866 deg).
+_GOBO_MIN_NEG_SZ = 0.05  # Numerical denominator floor for gobo distance/spread projection.
 _MAX_XY_LEN = math.sqrt(1.0 - _MIN_NEG_SZ * _MIN_NEG_SZ)
 _KEY_MAT_RIG_ID = "hoy_water_rig_id"
 _KEY_IMG_RIG_ID = "hoy_water_rig_id"
@@ -1290,6 +1291,7 @@ def build_floor_material(
     surface_height_img=None,
     secondary_caustics_img=None,
     secondary_sun_dir_unit: Vector | None = None,
+    secondary_ior: float | None = None,
     caustic_golden_mix: float = 0.0,
     caustic_contrast: float = 1.0,
     caustic_camera_max_peak: float = 0.0,
@@ -1306,8 +1308,17 @@ def build_floor_material(
     mat["hoy_water_bathymetry_used"] = bool(bathymetry_used)
     mat["hoy_water_projection_mode"] = str(projection_mode)
     mat["hoy_water_ior"] = float(ior)
+    eff_secondary_ior = float(ior) if secondary_ior is None else float(secondary_ior)
     mat["hoy_water_depth_m"] = float(depth_m)
     mat["hoy_water_shader_projection_enabled"] = bool(shader_projection_enabled)
+    if secondary_sun_dir_unit is not None or secondary_caustics_img is not None:
+        mat["hoy_water_secondary_ior"] = eff_secondary_ior
+    if secondary_sun_dir_unit is not None:
+        mat["hoy_water_secondary_sun_dir"] = [
+            float(secondary_sun_dir_unit.x),
+            float(secondary_sun_dir_unit.y),
+            float(secondary_sun_dir_unit.z),
+        ]
     if owner_obj is not None:
         mat["hoy_water_owner_obj"] = owner_obj
 
@@ -1498,7 +1509,7 @@ def build_floor_material(
         sx_slope = float(t0.x * inv_neg_tz)
         sy_slope = float(t0.y * inv_neg_tz)
         if secondary_sun_dir_unit is not None:
-            t1 = _refract_sun_dir_snell(secondary_sun_dir_unit, ior)
+            t1 = _refract_sun_dir_snell(secondary_sun_dir_unit, eff_secondary_ior)
             inv_neg_t1z = 1.0 / max(-t1.z, 1e-5)
             sx2_slope = float(t1.x * inv_neg_t1z)
             sy2_slope = float(t1.y * inv_neg_t1z)
@@ -1583,6 +1594,10 @@ def build_floor_material(
     configure_image_user(tex_c.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
     nt.links.new(uv1_sock, tex_c.inputs["Vector"])
 
+    bounded_no_tile = (mode == "bounded" and not tile_world_xy)
+    in_bounds_1 = _build_in_bounds_mask(nt, u_sock, v_sock, location=(120, -120)) if bounded_no_tile else None
+    in_bounds_2 = None
+
     if secondary_caustics_img is not None:
         shx2_node = nt.nodes.new("ShaderNodeValue")
         shx2_node.name = NODE_CAUSTIC_SHIFT2_X
@@ -1596,7 +1611,7 @@ def build_floor_material(
         shy2_node.location = (-520, 340)
         shy2_node.outputs[0].default_value = sy2_slope
 
-        uv2_sock, _u2, _v2 = _build_floor_uv(shx2_node, shy2_node, 260)
+        uv2_sock, u2_sock, v2_sock = _build_floor_uv(shx2_node, shy2_node, 260)
 
         tex_c2 = nt.nodes.new("ShaderNodeTexImage")
         tex_c2.location = (380, 420)
@@ -1606,11 +1621,29 @@ def build_floor_material(
         configure_image_user(tex_c2.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
         nt.links.new(uv2_sock, tex_c2.inputs["Vector"])
 
+        c1_sock = tex_c.outputs["Color"]
+        c2_sock = tex_c2.outputs["Color"]
+        if bounded_no_tile:
+            in_bounds_2 = _build_in_bounds_mask(nt, u2_sock, v2_sock, location=(120, 420))
+            m1_gate = _new_mix_rgba(nt, location=(440, 160), clamp_factor=True)
+            m1_gate.clamp_result = False
+            nt.links.new(in_bounds_1, _sock_by_name_type(m1_gate.inputs, "Factor", "VALUE"))
+            _sock_by_name_type(m1_gate.inputs, "A", "RGBA").default_value = (1.0, 1.0, 1.0, 1.0)
+            nt.links.new(c1_sock, _sock_by_name_type(m1_gate.inputs, "B", "RGBA"))
+            c1_sock = _sock_by_name_type(m1_gate.outputs, "Result", "RGBA")
+
+            m2_gate = _new_mix_rgba(nt, location=(440, 420), clamp_factor=True)
+            m2_gate.clamp_result = False
+            nt.links.new(in_bounds_2, _sock_by_name_type(m2_gate.inputs, "Factor", "VALUE"))
+            _sock_by_name_type(m2_gate.inputs, "A", "RGBA").default_value = (1.0, 1.0, 1.0, 1.0)
+            nt.links.new(c2_sock, _sock_by_name_type(m2_gate.inputs, "B", "RGBA"))
+            c2_sock = _sock_by_name_type(m2_gate.outputs, "Result", "RGBA")
+
         mix_seq = _new_mix_rgba(nt, location=(500, 280), clamp_factor=True)
         mix_seq.clamp_result = False
         nt.links.new(gm_node.outputs[0], _sock_by_name_type(mix_seq.inputs, "Factor", "VALUE"))
-        nt.links.new(tex_c.outputs["Color"], _sock_by_name_type(mix_seq.inputs, "A", "RGBA"))
-        nt.links.new(tex_c2.outputs["Color"], _sock_by_name_type(mix_seq.inputs, "B", "RGBA"))
+        nt.links.new(c1_sock, _sock_by_name_type(mix_seq.inputs, "A", "RGBA"))
+        nt.links.new(c2_sock, _sock_by_name_type(mix_seq.inputs, "B", "RGBA"))
         c_raw_sock = _sock_by_name_type(mix_seq.outputs, "Result", "RGBA")
     else:
         c_raw_sock = tex_c.outputs["Color"]
@@ -1654,11 +1687,17 @@ def build_floor_material(
     nt.links.new(r_focus.outputs["Value"], eff_fac.inputs[1])
     fac_sock = eff_fac.outputs["Value"]
 
-    if mode == "bounded" and not tile_world_xy:
-        in_bounds = _build_in_bounds_mask(nt, u_sock, v_sock, location=(120, -120))
+    if bounded_no_tile:
+        if in_bounds_2 is not None:
+            ib_any = _new_math(nt, "MAXIMUM", location=(260, 320), clamp=True)
+            nt.links.new(in_bounds_1, ib_any.inputs[0])
+            nt.links.new(in_bounds_2, ib_any.inputs[1])
+            floor_ib = ib_any.outputs["Value"]
+        else:
+            floor_ib = in_bounds_1
         eff_fac_bounded = _new_math(nt, "MULTIPLY", location=(360, 320))
         nt.links.new(fac_sock, eff_fac_bounded.inputs[0])
-        nt.links.new(in_bounds, eff_fac_bounded.inputs[1])
+        nt.links.new(floor_ib, eff_fac_bounded.inputs[1])
         fac_sock = eff_fac_bounded.outputs["Value"]
 
     if fade_sock is not None:
@@ -1745,12 +1784,20 @@ def build_or_update_gobo_light(
     offshore_fade_start_m: float = 0.0,
     offshore_fade_end_m: float = 0.0,
 ):
-    """Create or update the sharp adaptive collimated AREA gobo light for rig_id."""
+    """Create or update the sharp adaptive collimated AREA gobo light for rig_id atomically."""
+    fade_start = float(offshore_fade_start_m)
+    fade_end = float(offshore_fade_end_m)
+    if fade_end > 0.0 and fade_end <= fade_start:
+        raise ValueError(
+            f"offshore_fade_end_m ({fade_end}) must be greater than "
+            f"offshore_fade_start_m ({fade_start}) when enabled."
+        )
+
     warnings: list[str] = []
     warnings.extend(_check_world_sky_sun_disc(scene))
 
     e_x, e_y, e_z = _orthonormal_basis_from_sun(sun_dir_unit)
-    neg_sz = max(-sun_dir_unit.z, 0.05)
+    neg_sz = max(-sun_dir_unit.z, _GOBO_MIN_NEG_SZ)
 
     p_floor_center = Vector((cx, cy, z_water - depth_m))
     clearance_corners, receiver_corners = _collect_gobo_scene_corners(
@@ -1761,7 +1808,7 @@ def build_or_update_gobo_light(
         z_water=z_water,
         domain_size_m=domain_size_m,
         depth_m=depth_m,
-        offshore_fade_end_m=offshore_fade_end_m,
+        offshore_fade_end_m=fade_end,
         water_obj=water_obj,
     )
 
@@ -1807,261 +1854,360 @@ def build_or_update_gobo_light(
             gobo_obj = obj
             break
 
-    if gobo_obj is None:
-        light_data = bpy.data.lights.new(f"HoY_Gobo_{water_obj.name}", type="AREA")
-        light_data[_KEY_MAT_RIG_ID] = rig_id
-        gobo_obj = bpy.data.objects.new(f"HoY_Gobo_{water_obj.name}", light_data)
-        scene.collection.objects.link(gobo_obj)
-    else:
-        managed_data = gobo_obj.get(own_mod.KEY_GOBO_MANAGED_DATA)
-        if (
-            gobo_obj.data is not None
-            and gobo_obj.data is managed_data
-            and gobo_obj.data.get(_KEY_MAT_RIG_ID) == rig_id
-        ):
-            light_data = gobo_obj.data
+    # Build replacement light datablock completely off-object before mutating gobo_obj.
+    light_data = bpy.data.lights.new(f"HoY_Gobo_{water_obj.name}", type="AREA")
+    light_data[_KEY_MAT_RIG_ID] = rig_id
+    created_new_gobo = False
+    prev_state = None
+    old_managed_data = None
+    try:
+        light_data.shape = "RECTANGLE"
+        light_data.size = float(size_x)
+        light_data.size_y = float(size_y)
+        if hasattr(light_data, "spread"):
+            light_data.spread = float(spread_rad)
+        if hasattr(light_data, "normalize"):
+            light_data.normalize = True
+
+        # Copy sun appearance / color temperature.
+        e_sun_eff = _effective_sun_energy(sun_obj, gobo_sun_energy)
+        if sun_obj is not None and sun_obj.type == "LIGHT" and sun_obj.data.type == "SUN":
+            src = sun_obj.data
+            light_data.color = tuple(src.color)
+            if hasattr(light_data, "exposure") and hasattr(src, "exposure"):
+                light_data.exposure = float(src.exposure)
+            if hasattr(light_data, "use_temperature") and hasattr(src, "use_temperature"):
+                light_data.use_temperature = bool(src.use_temperature)
+            if hasattr(light_data, "temperature") and hasattr(src, "temperature"):
+                light_data.temperature = float(src.temperature)
         else:
-            light_data = bpy.data.lights.new(f"HoY_Gobo_{water_obj.name}", type="AREA")
-            light_data[_KEY_MAT_RIG_ID] = rig_id
-            gobo_obj.data = light_data
-        light_data.type = "AREA"
-        if gobo_obj.name not in scene.collection.objects and len(gobo_obj.users_scene) == 0:
-            scene.collection.objects.link(gobo_obj)
+            light_data.color = (1.0, 1.0, 1.0)
+            if hasattr(light_data, "exposure"):
+                light_data.exposure = 0.0
+            if hasattr(light_data, "use_temperature"):
+                light_data.use_temperature = False
 
-    light_data.shape = "RECTANGLE"
-    light_data.size = float(size_x)
-    light_data.size_y = float(size_y)
-    if hasattr(light_data, "spread"):
-        light_data.spread = float(spread_rad)
-    if hasattr(light_data, "normalize"):
-        light_data.normalize = True
+        light_data.energy = float(e_sun_eff) * float(size_x) * float(size_y)
 
-    # Copy sun appearance / color temperature.
-    e_sun_eff = _effective_sun_energy(sun_obj, gobo_sun_energy)
-    if sun_obj is not None and sun_obj.type == "LIGHT" and sun_obj.data.type == "SUN":
-        src = sun_obj.data
-        light_data.color = tuple(src.color)
-        if hasattr(light_data, "exposure") and hasattr(src, "exposure"):
-            light_data.exposure = float(src.exposure)
-        if hasattr(light_data, "use_temperature") and hasattr(src, "use_temperature"):
-            light_data.use_temperature = bool(src.use_temperature)
-        if hasattr(light_data, "temperature") and hasattr(src, "temperature"):
-            light_data.temperature = float(src.temperature)
-    else:
-        light_data.color = (1.0, 1.0, 1.0)
-        if hasattr(light_data, "exposure"):
-            light_data.exposure = 0.0
-        if hasattr(light_data, "use_temperature"):
-            light_data.use_temperature = False
+        # Build frozen M_2x2^-1 gobo shader node tree.
+        det = e_x.x * e_y.y - e_x.y * e_y.x
+        if abs(det) < 1e-6:
+            det = 1e-6 if det >= 0.0 else -1e-6
+        inv_00 = e_y.y / det
+        inv_01 = -e_x.y / det
+        inv_10 = -e_y.x / det
+        inv_11 = e_x.x / det
 
-    light_data.energy = float(e_sun_eff) * float(size_x) * float(size_y)
+        nt = _ensure_node_tree(light_data)
+        _clear_node_tree(nt)
 
-    # Transform matrix: columns are (e_x, e_y, e_z) with -e_z == s_hat.
-    gobo_obj.matrix_world = Matrix(
-        (
-            (e_x.x, e_y.x, e_z.x, p_light.x),
-            (e_x.y, e_y.y, e_z.y, p_light.y),
-            (e_x.z, e_y.z, e_z.z, p_light.z),
-            (0.0, 0.0, 0.0, 1.0),
+        out = nt.nodes.new("ShaderNodeOutputLight")
+        out.location = (900, 0)
+
+        em = nt.nodes.new("ShaderNodeEmission")
+        em.location = (660, 0)
+        em.inputs["Strength"].default_value = 1.0
+        nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        geo.location = (-1000, 0)
+        sep_p = nt.nodes.new("ShaderNodeSeparateXYZ")
+        sep_p.location = (-820, 0)
+        nt.links.new(geo.outputs["Parametric"], sep_p.inputs["Vector"])
+
+        # l_x = (p_u - 0.5) * size_x, l_y = (p_v - 0.5) * size_y
+        pu_c = _new_math(nt, "SUBTRACT", location=(-640, 120))
+        pu_c.inputs[1].default_value = 0.5
+        nt.links.new(sep_p.outputs["X"], pu_c.inputs[0])
+        lx = _new_math(nt, "MULTIPLY", location=(-480, 120))
+        lx.inputs[1].default_value = float(size_x)
+        nt.links.new(pu_c.outputs["Value"], lx.inputs[0])
+
+        pv_c = _new_math(nt, "SUBTRACT", location=(-640, -100))
+        pv_c.inputs[1].default_value = 0.5
+        nt.links.new(sep_p.outputs["Y"], pv_c.inputs[0])
+        ly = _new_math(nt, "MULTIPLY", location=(-480, -100))
+        ly.inputs[1].default_value = float(size_y)
+        nt.links.new(pv_c.outputs["Value"], ly.inputs[0])
+
+        # (dX, dY)^T = M_2x2^-1 (l_x, l_y)^T
+        m00 = _new_math(nt, "MULTIPLY", location=(-300, 200))
+        m00.inputs[1].default_value = float(inv_00)
+        nt.links.new(lx.outputs["Value"], m00.inputs[0])
+        m01 = _new_math(nt, "MULTIPLY", location=(-300, 80))
+        m01.inputs[1].default_value = float(inv_01)
+        nt.links.new(ly.outputs["Value"], m01.inputs[0])
+        dx_w = _new_math(nt, "ADD", location=(-140, 140))
+        nt.links.new(m00.outputs["Value"], dx_w.inputs[0])
+        nt.links.new(m01.outputs["Value"], dx_w.inputs[1])
+
+        m10 = _new_math(nt, "MULTIPLY", location=(-300, -60))
+        m10.inputs[1].default_value = float(inv_10)
+        nt.links.new(lx.outputs["Value"], m10.inputs[0])
+        m11 = _new_math(nt, "MULTIPLY", location=(-300, -180))
+        m11.inputs[1].default_value = float(inv_11)
+        nt.links.new(ly.outputs["Value"], m11.inputs[0])
+        dy_w = _new_math(nt, "ADD", location=(-140, -120))
+        nt.links.new(m10.outputs["Value"], dy_w.inputs[0])
+        nt.links.new(m11.outputs["Value"], dy_w.inputs[1])
+
+        u_div = _new_math(nt, "DIVIDE", location=(20, 140))
+        u_div.inputs[1].default_value = float(domain_size_m)
+        nt.links.new(dx_w.outputs["Value"], u_div.inputs[0])
+        u_val = _new_math(nt, "ADD", location=(160, 140))
+        u_val.inputs[1].default_value = 0.5
+        nt.links.new(u_div.outputs["Value"], u_val.inputs[0])
+
+        v_div = _new_math(nt, "DIVIDE", location=(20, -120))
+        v_div.inputs[1].default_value = float(domain_size_m)
+        nt.links.new(dy_w.outputs["Value"], v_div.inputs[0])
+        v_val = _new_math(nt, "ADD", location=(160, -120))
+        v_val.inputs[1].default_value = 0.5
+        nt.links.new(v_div.outputs["Value"], v_val.inputs[0])
+
+        uv_comb = nt.nodes.new("ShaderNodeCombineXYZ")
+        uv_comb.location = (300, 10)
+        nt.links.new(u_val.outputs["Value"], uv_comb.inputs["X"])
+        nt.links.new(v_val.outputs["Value"], uv_comb.inputs["Y"])
+
+        ext = "REPEAT" if (mode == "periodic" or tile_world_xy) else "CLIP"
+
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.name = "HoY_GoboCausticsSeq1"
+        tex.location = (220, 320)
+        tex.image = caustics_img
+        tex.extension = ext
+        tex.interpolation = "Linear"
+        configure_image_user(tex.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
+        nt.links.new(uv_comb.outputs["Vector"], tex.inputs["Vector"])
+
+        # Always create standardized control nodes on gobo trees (single authoritative strength: HoY_CausticStrength).
+        cs_val = nt.nodes.new("ShaderNodeValue")
+        cs_val.name = NODE_CAUSTIC_STRENGTH
+        cs_val.label = "Caustic Strength"
+        cs_val.location = (220, -240)
+        cs_val.outputs[0].default_value = float(caustic_strength)
+
+        gm_val = nt.nodes.new("ShaderNodeValue")
+        gm_val.name = NODE_CAUSTIC_GOLDEN_MIX
+        gm_val.label = "Caustic Golden Mix"
+        gm_val.location = (220, -120)
+        gm_val.outputs[0].default_value = max(0.0, min(1.0, float(caustic_golden_mix)))
+
+        pk_val = nt.nodes.new("ShaderNodeValue")
+        pk_val.name = NODE_CAUSTIC_CAMERA_MAX_PEAK
+        pk_val.label = "Caustic Camera Max Peak"
+        pk_val.location = (220, -360)
+        pk_val.outputs[0].default_value = max(0.0, float(caustic_camera_max_peak))
+
+        if secondary_caustics_img is not None:
+            tex2 = nt.nodes.new("ShaderNodeTexImage")
+            tex2.name = "HoY_GoboCausticsSeq2"
+            tex2.location = (220, 560)
+            tex2.image = secondary_caustics_img
+            tex2.extension = ext
+            tex2.interpolation = "Linear"
+            configure_image_user(tex2.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
+            nt.links.new(uv_comb.outputs["Vector"], tex2.inputs["Vector"])
+
+            mix_seq = _new_mix_rgba(nt, location=(360, 420), clamp_factor=True)
+            mix_seq.clamp_result = False
+            nt.links.new(gm_val.outputs[0], _sock_by_name_type(mix_seq.inputs, "Factor", "VALUE"))
+            nt.links.new(tex.outputs["Color"], _sock_by_name_type(mix_seq.inputs, "A", "RGBA"))
+            nt.links.new(tex2.outputs["Color"], _sock_by_name_type(mix_seq.inputs, "B", "RGBA"))
+            c_raw_sock = _sock_by_name_type(mix_seq.outputs, "Result", "RGBA")
+        else:
+            c_raw_sock = tex.outputs["Color"]
+
+        # Apply camera peak cap (>= 1.0 when > 0.0) BEFORE mixing with neutral white (1, 1, 1).
+        from . import _caustic_splice as cs_mod
+
+        c_capped_sock = cs_mod._build_camera_cap_and_diffuse_clamp(
+            nt, c_raw_sock, pk_val, location=(360, 120)
         )
-    )
 
-    # Ray visibility flags.
-    gobo_obj.visible_camera = False
-    gobo_obj.visible_glossy = False
-    gobo_obj.visible_transmission = False
-    gobo_obj.visible_volume_scatter = False
-    gobo_obj.visible_diffuse = True
-    if hasattr(gobo_obj, "visible_shadow"):
-        gobo_obj.visible_shadow = False
+        if mode == "bounded" and not tile_world_xy:
+            in_bounds = _build_in_bounds_mask(nt, u_val.outputs["Value"], v_val.outputs["Value"], location=(300, -340))
+            eff_fac = _new_math(nt, "MULTIPLY", location=(460, -180))
+            nt.links.new(cs_val.outputs[0], eff_fac.inputs[0])
+            nt.links.new(in_bounds, eff_fac.inputs[1])
+            fac_sock = eff_fac.outputs["Value"]
+        else:
+            fac_sock = cs_val.outputs[0]
 
-    # Build frozen M_2x2^-1 gobo shader node tree.
-    det = e_x.x * e_y.y - e_x.y * e_y.x
-    if abs(det) < 1e-6:
-        det = 1e-6 if det >= 0.0 else -1e-6
-    inv_00 = e_y.y / det
-    inv_01 = -e_x.y / det
-    inv_10 = -e_y.x / det
-    inv_11 = e_x.x / det
+        if fade_end > 0.0:
+            fade_sock = cs_mod.build_offshore_fade_mask(
+                nt,
+                dx_w.outputs["Value"],
+                dy_w.outputs["Value"],
+                0.0,
+                0.0,
+                fade_start,
+                fade_end,
+                location=(320, -560),
+            )
+            eff_fade = _new_math(nt, "MULTIPLY", location=(560, -240))
+            nt.links.new(fac_sock, eff_fade.inputs[0])
+            nt.links.new(fade_sock, eff_fade.inputs[1])
+            fac_sock = eff_fade.outputs["Value"]
 
-    nt = _ensure_node_tree(light_data)
-    _clear_node_tree(nt)
+        mix_col = _new_mix_rgba(nt, location=(680, 120), clamp_factor=True)
+        mix_col.clamp_result = False
+        nt.links.new(fac_sock, _sock_by_name_type(mix_col.inputs, "Factor", "VALUE"))
+        _sock_by_name_type(mix_col.inputs, "A", "RGBA").default_value = (1.0, 1.0, 1.0, 1.0)
+        nt.links.new(c_capped_sock, _sock_by_name_type(mix_col.inputs, "B", "RGBA"))
+        nt.links.new(_sock_by_name_type(mix_col.outputs, "Result", "RGBA"), em.inputs["Color"])
 
-    out = nt.nodes.new("ShaderNodeOutputLight")
-    out.location = (900, 0)
+        # Validate complete light node tree before swapping onto gobo_obj.
+        if out.inputs.get("Surface") is None or not out.inputs["Surface"].is_linked:
+            raise RuntimeError("Built gobo light node tree is missing a linked Surface output.")
 
-    em = nt.nodes.new("ShaderNodeEmission")
-    em.location = (660, 0)
-    em.inputs["Strength"].default_value = 1.0
-    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+        from . import _lighting_sync as ls_mod
 
-    geo = nt.nodes.new("ShaderNodeNewGeometry")
-    geo.location = (-1000, 0)
-    sep_p = nt.nodes.new("ShaderNodeSeparateXYZ")
-    sep_p.location = (-820, 0)
-    nt.links.new(geo.outputs["Parametric"], sep_p.inputs["Vector"])
+        if gobo_obj is None:
+            gobo_obj = bpy.data.objects.new(f"HoY_Gobo_{water_obj.name}", light_data)
+            scene.collection.objects.link(gobo_obj)
+            created_new_gobo = True
+        else:
+            old_managed_data = gobo_obj.get(own_mod.KEY_GOBO_MANAGED_DATA)
+            idprop_keys = (
+                own_mod.KEY_GOBO_RIG_ID,
+                own_mod.KEY_GOBO_OWNER_OBJ,
+                own_mod.KEY_GOBO_FLOOR_OBJ,
+                own_mod.KEY_GOBO_SUN_OBJ,
+                own_mod.KEY_GOBO_MANAGED_DATA,
+                ls_mod.KEY_GOBO_BUILD_DESC,
+                ls_mod.KEY_GOBO_SUN_DIR,
+                ls_mod.KEY_GOBO_BASE_ENERGY,
+                ll_mod.KEY_GOBO_MANAGED_LL_COL,
+            )
+            prev_state = {
+                "data": gobo_obj.data,
+                "matrix_world": gobo_obj.matrix_world.copy(),
+                "visible_camera": gobo_obj.visible_camera,
+                "visible_glossy": gobo_obj.visible_glossy,
+                "visible_transmission": gobo_obj.visible_transmission,
+                "visible_volume_scatter": gobo_obj.visible_volume_scatter,
+                "visible_diffuse": gobo_obj.visible_diffuse,
+                "visible_shadow": getattr(gobo_obj, "visible_shadow", None),
+                "receiver_collection": gobo_obj.light_linking.receiver_collection if hasattr(gobo_obj, "light_linking") else None,
+                "blocker_collection": gobo_obj.light_linking.blocker_collection if hasattr(gobo_obj, "light_linking") else None,
+                "idprops": {k: gobo_obj[k] for k in idprop_keys if k in gobo_obj},
+                "was_unlinked": (len(gobo_obj.users_scene) == 0),
+            }
+            if gobo_obj.name not in scene.collection.objects and len(gobo_obj.users_scene) == 0:
+                scene.collection.objects.link(gobo_obj)
+            gobo_obj.data = light_data
 
-    # l_x = (p_u - 0.5) * size_x, l_y = (p_v - 0.5) * size_y
-    pu_c = _new_math(nt, "SUBTRACT", location=(-640, 120))
-    pu_c.inputs[1].default_value = 0.5
-    nt.links.new(sep_p.outputs["X"], pu_c.inputs[0])
-    lx = _new_math(nt, "MULTIPLY", location=(-480, 120))
-    lx.inputs[1].default_value = float(size_x)
-    nt.links.new(pu_c.outputs["Value"], lx.inputs[0])
+        # Transform matrix: columns are (e_x, e_y, e_z) with -e_z == s_hat.
+        gobo_obj.matrix_world = Matrix(
+            (
+                (e_x.x, e_y.x, e_z.x, p_light.x),
+                (e_x.y, e_y.y, e_z.y, p_light.y),
+                (e_x.z, e_y.z, e_z.z, p_light.z),
+                (0.0, 0.0, 0.0, 1.0),
+            )
+        )
 
-    pv_c = _new_math(nt, "SUBTRACT", location=(-640, -100))
-    pv_c.inputs[1].default_value = 0.5
-    nt.links.new(sep_p.outputs["Y"], pv_c.inputs[0])
-    ly = _new_math(nt, "MULTIPLY", location=(-480, -100))
-    ly.inputs[1].default_value = float(size_y)
-    nt.links.new(pv_c.outputs["Value"], ly.inputs[0])
+        # Ray visibility flags.
+        gobo_obj.visible_camera = False
+        gobo_obj.visible_glossy = False
+        gobo_obj.visible_transmission = False
+        gobo_obj.visible_volume_scatter = False
+        gobo_obj.visible_diffuse = True
+        if hasattr(gobo_obj, "visible_shadow"):
+            gobo_obj.visible_shadow = False
 
-    # (dX, dY)^T = M_2x2^-1 (l_x, l_y)^T
-    m00 = _new_math(nt, "MULTIPLY", location=(-300, 200))
-    m00.inputs[1].default_value = float(inv_00)
-    nt.links.new(lx.outputs["Value"], m00.inputs[0])
-    m01 = _new_math(nt, "MULTIPLY", location=(-300, 80))
-    m01.inputs[1].default_value = float(inv_01)
-    nt.links.new(ly.outputs["Value"], m01.inputs[0])
-    dx_w = _new_math(nt, "ADD", location=(-140, 140))
-    nt.links.new(m00.outputs["Value"], dx_w.inputs[0])
-    nt.links.new(m01.outputs["Value"], dx_w.inputs[1])
+        gobo_obj[own_mod.KEY_GOBO_RIG_ID] = rig_id
+        gobo_obj[own_mod.KEY_GOBO_OWNER_OBJ] = water_obj
+        gobo_obj[own_mod.KEY_GOBO_FLOOR_OBJ] = floor_obj
+        gobo_obj[own_mod.KEY_GOBO_SUN_OBJ] = sun_obj
+        gobo_obj[own_mod.KEY_GOBO_MANAGED_DATA] = light_data
 
-    m10 = _new_math(nt, "MULTIPLY", location=(-300, -60))
-    m10.inputs[1].default_value = float(inv_10)
-    nt.links.new(lx.outputs["Value"], m10.inputs[0])
-    m11 = _new_math(nt, "MULTIPLY", location=(-300, -180))
-    m11.inputs[1].default_value = float(inv_11)
-    nt.links.new(ly.outputs["Value"], m11.inputs[0])
-    dy_w = _new_math(nt, "ADD", location=(-140, -120))
-    nt.links.new(m10.outputs["Value"], dy_w.inputs[0])
-    nt.links.new(m11.outputs["Value"], dy_w.inputs[1])
+        # Persist gobo build descriptor & clear stale NIGHT base energy so sync rebuilds atomically.
+        ls_mod.persist_gobo_build_descriptor(
+            gobo_obj,
+            cx=cx,
+            cy=cy,
+            z_water=z_water,
+            domain_size_m=domain_size_m,
+            depth_m=depth_m,
+            dx_m=dx_m,
+            mode=mode,
+            sun_dir_unit=sun_dir_unit,
+            gobo_sun_energy=gobo_sun_energy,
+            gobo_spread_deg=gobo_spread_deg,
+            gobo_auto_sharpness=gobo_auto_sharpness,
+            start_frame=start_frame,
+            num_frames=num_frames,
+            is_loop=is_loop,
+            caustic_strength=caustic_strength,
+            caustic_golden_mix=caustic_golden_mix,
+            caustic_camera_max_peak=caustic_camera_max_peak,
+            tile_world_xy=tile_world_xy,
+            offshore_fade_start_m=fade_start,
+            offshore_fade_end_m=fade_end,
+        )
 
-    u_div = _new_math(nt, "DIVIDE", location=(20, 140))
-    u_div.inputs[1].default_value = float(domain_size_m)
-    nt.links.new(dx_w.outputs["Value"], u_div.inputs[0])
-    u_val = _new_math(nt, "ADD", location=(160, 140))
-    u_val.inputs[1].default_value = 0.5
-    nt.links.new(u_div.outputs["Value"], u_val.inputs[0])
+        warnings.extend(ll_mod.attach_gobo_floor_inclusion(gobo_obj, floor_obj, rig_id))
+    except Exception:
+        if created_new_gobo and gobo_obj is not None:
+            try:
+                ll_mod.release_gobo_light_linking(gobo_obj)
+                bpy.data.objects.remove(gobo_obj, do_unlink=True)
+            except ReferenceError:
+                pass
+        elif prev_state is not None and gobo_obj is not None:
+            try:
+                gobo_obj.data = prev_state["data"]
+                gobo_obj.matrix_world = prev_state["matrix_world"]
+                gobo_obj.visible_camera = prev_state["visible_camera"]
+                gobo_obj.visible_glossy = prev_state["visible_glossy"]
+                gobo_obj.visible_transmission = prev_state["visible_transmission"]
+                gobo_obj.visible_volume_scatter = prev_state["visible_volume_scatter"]
+                gobo_obj.visible_diffuse = prev_state["visible_diffuse"]
+                if prev_state["visible_shadow"] is not None and hasattr(gobo_obj, "visible_shadow"):
+                    gobo_obj.visible_shadow = prev_state["visible_shadow"]
+                if hasattr(gobo_obj, "light_linking"):
+                    gobo_obj.light_linking.receiver_collection = prev_state["receiver_collection"]
+                    gobo_obj.light_linking.blocker_collection = prev_state["blocker_collection"]
+                for k in (
+                    own_mod.KEY_GOBO_RIG_ID,
+                    own_mod.KEY_GOBO_OWNER_OBJ,
+                    own_mod.KEY_GOBO_FLOOR_OBJ,
+                    own_mod.KEY_GOBO_SUN_OBJ,
+                    own_mod.KEY_GOBO_MANAGED_DATA,
+                    "hoy_water_gobo_build_desc",
+                    "hoy_water_gobo_sun_dir",
+                    "hoy_water_gobo_base_energy",
+                    ll_mod.KEY_GOBO_MANAGED_LL_COL,
+                ):
+                    if k in prev_state["idprops"]:
+                        gobo_obj[k] = prev_state["idprops"][k]
+                    elif k in gobo_obj:
+                        del gobo_obj[k]
+                if prev_state["was_unlinked"] and gobo_obj.name in scene.collection.objects:
+                    scene.collection.objects.unlink(gobo_obj)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            if light_data.users == 0:
+                bpy.data.lights.remove(light_data)
+        except ReferenceError:
+            pass
+        raise
 
-    v_div = _new_math(nt, "DIVIDE", location=(20, -120))
-    v_div.inputs[1].default_value = float(domain_size_m)
-    nt.links.new(dy_w.outputs["Value"], v_div.inputs[0])
-    v_val = _new_math(nt, "ADD", location=(160, -120))
-    v_val.inputs[1].default_value = 0.5
-    nt.links.new(v_div.outputs["Value"], v_val.inputs[0])
-
-    uv_comb = nt.nodes.new("ShaderNodeCombineXYZ")
-    uv_comb.location = (300, 10)
-    nt.links.new(u_val.outputs["Value"], uv_comb.inputs["X"])
-    nt.links.new(v_val.outputs["Value"], uv_comb.inputs["Y"])
-
-    ext = "REPEAT" if (mode == "periodic" or tile_world_xy) else "CLIP"
-
-    tex = nt.nodes.new("ShaderNodeTexImage")
-    tex.name = "HoY_GoboCausticsSeq1"
-    tex.location = (220, 320)
-    tex.image = caustics_img
-    tex.extension = ext
-    tex.interpolation = "Linear"
-    configure_image_user(tex.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
-    nt.links.new(uv_comb.outputs["Vector"], tex.inputs["Vector"])
-
-    # Always create standardized control nodes on gobo trees (single authoritative strength: HoY_CausticStrength).
-    cs_val = nt.nodes.new("ShaderNodeValue")
-    cs_val.name = NODE_CAUSTIC_STRENGTH
-    cs_val.label = "Caustic Strength"
-    cs_val.location = (220, -240)
-    cs_val.outputs[0].default_value = float(caustic_strength)
-
-    gm_val = nt.nodes.new("ShaderNodeValue")
-    gm_val.name = NODE_CAUSTIC_GOLDEN_MIX
-    gm_val.label = "Caustic Golden Mix"
-    gm_val.location = (220, -120)
-    gm_val.outputs[0].default_value = max(0.0, min(1.0, float(caustic_golden_mix)))
-
-    pk_val = nt.nodes.new("ShaderNodeValue")
-    pk_val.name = NODE_CAUSTIC_CAMERA_MAX_PEAK
-    pk_val.label = "Caustic Camera Max Peak"
-    pk_val.location = (220, -360)
-    pk_val.outputs[0].default_value = max(0.0, float(caustic_camera_max_peak))
-
-    if secondary_caustics_img is not None:
-        tex2 = nt.nodes.new("ShaderNodeTexImage")
-        tex2.name = "HoY_GoboCausticsSeq2"
-        tex2.location = (220, 560)
-        tex2.image = secondary_caustics_img
-        tex2.extension = ext
-        tex2.interpolation = "Linear"
-        configure_image_user(tex2.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
-        nt.links.new(uv_comb.outputs["Vector"], tex2.inputs["Vector"])
-
-        mix_seq = _new_mix_rgba(nt, location=(360, 420), clamp_factor=True)
-        mix_seq.clamp_result = False
-        nt.links.new(gm_val.outputs[0], _sock_by_name_type(mix_seq.inputs, "Factor", "VALUE"))
-        nt.links.new(tex.outputs["Color"], _sock_by_name_type(mix_seq.inputs, "A", "RGBA"))
-        nt.links.new(tex2.outputs["Color"], _sock_by_name_type(mix_seq.inputs, "B", "RGBA"))
-        c_raw_sock = _sock_by_name_type(mix_seq.outputs, "Result", "RGBA")
-    else:
-        c_raw_sock = tex.outputs["Color"]
-
-    # Apply camera peak cap (>= 1.0 when > 0.0) BEFORE mixing with neutral white (1, 1, 1).
-    from . import _caustic_splice as cs_mod
-
-    c_capped_sock = cs_mod._build_camera_cap_and_diffuse_clamp(
-        nt, c_raw_sock, pk_val, location=(360, 120)
-    )
-
-    if mode == "bounded" and not tile_world_xy:
-        in_bounds = _build_in_bounds_mask(nt, u_val.outputs["Value"], v_val.outputs["Value"], location=(300, -340))
-        eff_fac = _new_math(nt, "MULTIPLY", location=(460, -180))
-        nt.links.new(cs_val.outputs[0], eff_fac.inputs[0])
-        nt.links.new(in_bounds, eff_fac.inputs[1])
-        fac_sock = eff_fac.outputs["Value"]
-    else:
-        fac_sock = cs_val.outputs[0]
-
-    mix_col = _new_mix_rgba(nt, location=(680, 120), clamp_factor=True)
-    mix_col.clamp_result = False
-    nt.links.new(fac_sock, _sock_by_name_type(mix_col.inputs, "Factor", "VALUE"))
-    _sock_by_name_type(mix_col.inputs, "A", "RGBA").default_value = (1.0, 1.0, 1.0, 1.0)
-    nt.links.new(c_capped_sock, _sock_by_name_type(mix_col.inputs, "B", "RGBA"))
-    nt.links.new(_sock_by_name_type(mix_col.outputs, "Result", "RGBA"), em.inputs["Color"])
-
-    gobo_obj[own_mod.KEY_GOBO_RIG_ID] = rig_id
-    gobo_obj[own_mod.KEY_GOBO_OWNER_OBJ] = water_obj
-    gobo_obj[own_mod.KEY_GOBO_FLOOR_OBJ] = floor_obj
-    gobo_obj[own_mod.KEY_GOBO_SUN_OBJ] = sun_obj
-    gobo_obj[own_mod.KEY_GOBO_MANAGED_DATA] = light_data
-
-    # Persist gobo build descriptor & clear stale NIGHT base energy so sync rebuilds atomically.
-    from . import _lighting_sync as ls_mod
-
-    ls_mod.persist_gobo_build_descriptor(
-        gobo_obj,
-        cx=cx,
-        cy=cy,
-        z_water=z_water,
-        domain_size_m=domain_size_m,
-        depth_m=depth_m,
-        dx_m=dx_m,
-        mode=mode,
-        sun_dir_unit=sun_dir_unit,
-        gobo_sun_energy=gobo_sun_energy,
-        gobo_spread_deg=gobo_spread_deg,
-        gobo_auto_sharpness=gobo_auto_sharpness,
-        start_frame=start_frame,
-        num_frames=num_frames,
-        is_loop=is_loop,
-        caustic_strength=caustic_strength,
-        caustic_golden_mix=caustic_golden_mix,
-        caustic_camera_max_peak=caustic_camera_max_peak,
-        tile_world_xy=tile_world_xy,
-        offshore_fade_start_m=offshore_fade_start_m,
-        offshore_fade_end_m=offshore_fade_end_m,
-    )
-
-    warnings.extend(ll_mod.attach_gobo_floor_inclusion(gobo_obj, floor_obj, rig_id))
+    # Swap succeeded: retire old managed light datablock only if unused and truly managed.
+    if (
+        old_managed_data is not None
+        and old_managed_data is not light_data
+        and old_managed_data.get(_KEY_MAT_RIG_ID) == rig_id
+    ):
+        try:
+            if old_managed_data.users == 0:
+                bpy.data.lights.remove(old_managed_data)
+        except ReferenceError:
+            pass
 
     return gobo_obj, warnings
 
@@ -2246,6 +2392,13 @@ def apply_water_caustic_rig(
             f"projection_mode '{projection_mode}' requires floor_obj to be distinct from water_obj."
         )
 
+    if float(offshore_fade_end_m) > 0.0 and float(offshore_fade_end_m) <= float(offshore_fade_start_m):
+        raise ValueError(
+            f"offshore_fade_end_m ({float(offshore_fade_end_m)}) must be greater than "
+            f"offshore_fade_start_m ({float(offshore_fade_start_m)}) when enabled."
+        )
+    target_materials = list(target_materials) if target_materials is not None else None
+
     if getattr(bpy.context, "view_layer", None) is not None:
         bpy.context.view_layer.update()
 
@@ -2311,6 +2464,7 @@ def apply_water_caustic_rig(
     if (secondary_manifest is None) != (secondary_seq_dir is None):
         raise ValueError("secondary_manifest and secondary_seq_dir must both be supplied together (or both omitted).")
     secondary_sun_dir_unit: Vector | None = None
+    secondary_ior: float | None = None
     if secondary_manifest is not None and secondary_seq_dir is not None:
         validate_declared_exr_assets(secondary_seq_dir, secondary_manifest, require_foam=False)
         sf_files = secondary_manifest["files"]
@@ -2352,6 +2506,13 @@ def apply_water_caustic_rig(
             raise ValueError(
                 f"Secondary sequence surface_height_used ({sec_surf}) != primary ({surface_height_used})."
             )
+        pri_bathy_sha = manifest["files"].get("bathymetry_sha256") if manifest is not None else None
+        sec_bathy_sha = sf_files.get("bathymetry_sha256")
+        if pri_bathy_sha is not None and sec_bathy_sha is not None and str(pri_bathy_sha) != str(sec_bathy_sha):
+            raise ValueError(
+                f"Secondary sequence bathymetry_sha256 ({sec_bathy_sha!r}) != primary ({pri_bathy_sha!r})."
+            )
+        secondary_ior = float(sf_cfg.get("ior", ior))
         if isinstance(sf_cfg.get("sun_dir"), (list, tuple)) and len(sf_cfg["sun_dir"]) == 3:
             sd2 = sf_cfg["sun_dir"]
             secondary_sun_dir_unit = _normalize_sun_dir((float(sd2[0]), float(sd2[1]), float(sd2[2])))
@@ -2380,36 +2541,90 @@ def apply_water_caustic_rig(
     if floor_obj is not None:
         own_mod.check_floor_owner_conflict(floor_obj, water_obj)
 
-    # Read-only receiver role/conflict preflight BEFORE reconciling/mutating anything!
+    # Read-only effective projection mode, domain center, and spray/receiver preflight
+    # BEFORE reconciling orphans, resolving IDs, or mutating any scene datablock.
     from . import _caustic_splice as cs_mod
+
+    non_planar_water = bool(surface_height_used or surface_height_path is not None)
+    cx, cy, z_water = cs_mod.resolve_domain_center_and_z(
+        water_obj, center_xy=center_xy, use_top_z=(not non_planar_water)
+    )
+    if dx_m is None:
+        dx_m = float(domain_size_m) / 512.0
+
+    effective_mode = projection_mode
+    mode_warnings: list[str] = []
+    if floor_obj is not None and effective_mode in ("GOBO_PLUS_ABSORPTION", "LIGHT_GOBO"):
+        floor_corners = _world_bbox_corners(floor_obj)
+        floor_max_z = max((c.z for c in floor_corners), default=z_water - depth_m)
+        emergent = floor_max_z > (z_water + 1e-3)
+        fade_oversized = (
+            float(offshore_fade_end_m) > 0.0
+            and any(
+                abs(c.x - cx) > float(offshore_fade_end_m) + 1e-3
+                or abs(c.y - cy) > float(offshore_fade_end_m) + 1e-3
+                for c in floor_corners
+            )
+        )
+        if fade_oversized:
+            effective_mode = "SHADER_PROJECTION"
+            mode_warnings.append(
+                f"Auto-switched projection_mode from '{projection_mode}' to 'SHADER_PROJECTION' "
+                f"because floor '{floor_obj.name}' extends beyond offshore_fade_end_m="
+                f"{float(offshore_fade_end_m):.2f}m (prevents dark cutoffs outside the gobo fade box)."
+            )
+        elif (bathymetry_used or emergent or non_planar_water) and not allow_planar_gobo_on_bathymetry:
+            effective_mode = "SHADER_PROJECTION"
+            if bathymetry_used:
+                reason = "bathymetry"
+            elif non_planar_water:
+                reason = "non-planar water surface"
+            else:
+                reason = "emergent floor geometry above water plane"
+            mode_warnings.append(
+                f"Auto-switched projection_mode from '{projection_mode}' to 'SHADER_PROJECTION' "
+                f"due to {reason}. Set allow_planar_gobo_on_bathymetry=True to override."
+            )
 
     wants_splice = bool(
         splice_into_existing_material
         or receiver_collection is not None
-        or (target_materials is not None and len(list(target_materials)) > 0)
+        or bool(target_materials)
     )
     existing_rig_id_for_preflight = water_obj.get(own_mod.KEY_WATER_RIG_ID)
+    splice_floor_now = bool(splice_into_existing_material and effective_mode != "LIGHT_GOBO")
+    floor_proj_en = (effective_mode == "SHADER_PROJECTION")
+    receiver_assignments = None
+    receiver_plan_warnings: list[str] = []
     if wants_splice:
-        cs_mod._plan_receiver_assignments(
+        receiver_assignments, receiver_plan_warnings = cs_mod._plan_receiver_assignments(
             water_obj=water_obj,
             floor_obj=floor_obj,
-            splice_floor=bool(splice_into_existing_material),
-            floor_shader_projection=False,
+            splice_floor=splice_floor_now,
+            floor_shader_projection=floor_proj_en,
             receiver_collection=receiver_collection,
             target_materials=target_materials,
             rig_id=str(existing_rig_id_for_preflight or ""),
         )
 
-    # Preflight unresolved spray ownership before any mutation when refreshing with a foam sequence.
+    # Preflight spray ownership AND candidate budget BEFORE any scene mutation.
     if foam_pattern_first is not None and Path(foam_pattern_first).is_file():
         from . import gn_ripples
 
-        gn_ripples.resolve_spray_modifier_for_rebuild(water_obj)
+        preflight_spray_mod = gn_ripples.resolve_spray_modifier_for_rebuild(water_obj)
+        if preflight_spray_mod is not None:
+            gn_ripples.validate_spray_refresh_budget(
+                water_obj,
+                preflight_spray_mod,
+                cx=cx,
+                cy=cy,
+                offshore_fade_end_m=offshore_fade_end_m,
+            )
 
-    # Reconcile orphaned rigs now that asset preflight passed.
+    # Reconcile orphaned rigs now that ALL read-only preflight passed.
     own_mod.reconcile_orphaned_rigs(scene=scene)
 
-    warnings: list[str] = []
+    warnings: list[str] = list(mode_warnings)
     if tile_world_xy and mode == "bounded":
         warnings.append(
             "tile_world_xy=True with mode='bounded' forces REPEAT extension and disables "
@@ -2426,107 +2641,62 @@ def apply_water_caustic_rig(
         warnings.append(
             f"Detected duplicate water object '{water_obj.name}'; assigned fresh rig ID."
         )
-
-    non_planar_water = bool(surface_height_used or surface_height_path is not None)
-    # Use top face waterline for planar water (including flat-topped thick volumes).
-    cx, cy, z_water = cs_mod.resolve_domain_center_and_z(
-        water_obj, center_xy=center_xy, use_top_z=(not non_planar_water)
-    )
-    if dx_m is None:
-        dx_m = float(domain_size_m) / 512.0
+        # Re-resolve authoritative receiver plan if duplicate minted a fresh rig ID.
+        if wants_splice:
+            receiver_assignments, receiver_plan_warnings = cs_mod._plan_receiver_assignments(
+                water_obj=water_obj,
+                floor_obj=floor_obj,
+                splice_floor=splice_floor_now,
+                floor_shader_projection=floor_proj_en,
+                receiver_collection=receiver_collection,
+                target_materials=target_materials,
+                rig_id=rig_id,
+            )
 
     sun_dir_unit = _sun_dir_from_object(sun_obj) if sun_obj is not None else _normalize_sun_dir(sun_dir)
     if secondary_sun_dir_unit is None:
         secondary_sun_dir_unit = sun_dir_unit
+    if secondary_ior is None:
+        secondary_ior = float(ior)
 
-    effective_mode = projection_mode
-    if floor_obj is not None and effective_mode in ("GOBO_PLUS_ABSORPTION", "LIGHT_GOBO"):
-        floor_corners = _world_bbox_corners(floor_obj)
-        floor_max_z = max((c.z for c in floor_corners), default=z_water - depth_m)
-        emergent = floor_max_z > (z_water + 1e-3)
-        if (bathymetry_used or emergent or non_planar_water) and not allow_planar_gobo_on_bathymetry:
-            effective_mode = "SHADER_PROJECTION"
-            if bathymetry_used:
-                reason = "bathymetry"
-            elif non_planar_water:
-                reason = "non-planar water surface"
-            else:
-                reason = "emergent floor geometry above water plane"
-            warnings.append(
-                f"Auto-switched projection_mode from '{projection_mode}' to 'SHADER_PROJECTION' "
-                f"due to {reason}. Set allow_planar_gobo_on_bathymetry=True to override."
-            )
+    # Snapshot pre-mutation state for transactional rollback on unexpected failure.
+    def _snap_obj_state(ob):
+        if ob is None:
+            return None
+        slots = [(i, str(s.link), s.material) for i, s in enumerate(getattr(ob, "material_slots", ()))]
+        data = getattr(ob, "data", None)
+        data_mats = list(data.materials) if (data is not None and hasattr(data, "materials")) else None
+        idprops = {k: ob[k] for k in list(ob.keys()) if str(k).startswith("hoy_water_")}
+        return {"obj": ob, "slots": slots, "data": data, "data_mats": data_mats, "idprops": idprops}
 
-    # Load/refresh managed EXR sequences.
-    height_img = load_or_refresh_exr_sequence(
-        f"{_MANAGED_IMG_PREFIX}height_{rig_id[:8]}",
-        height_pattern_first,
-        start_frame=start_frame,
-        num_frames=num_frames,
-        is_loop=is_loop,
-        kind="height",
-        rig_id=rig_id,
-        owner_obj=water_obj,
-    )
-    normal_img = load_or_refresh_exr_sequence(
-        f"{_MANAGED_IMG_PREFIX}normal_{rig_id[:8]}",
-        normal_pattern_first,
-        start_frame=start_frame,
-        num_frames=num_frames,
-        is_loop=is_loop,
-        kind="normal",
-        rig_id=rig_id,
-        owner_obj=water_obj,
-    )
-    caustics_img = load_or_refresh_exr_sequence(
-        f"{_MANAGED_IMG_PREFIX}caustics_{rig_id[:8]}",
-        caustics_pattern_first,
-        start_frame=start_frame,
-        num_frames=num_frames,
-        is_loop=is_loop,
-        kind="caustics",
-        rig_id=rig_id,
-        owner_obj=water_obj,
-    )
-    secondary_caustics_img = None
-    if secondary_caustics_pattern_first is not None:
-        secondary_caustics_img = load_or_refresh_exr_sequence(
-            f"{_MANAGED_IMG_PREFIX}caustics2_{rig_id[:8]}",
-            secondary_caustics_pattern_first,
-            start_frame=start_frame,
-            num_frames=num_frames,
-            is_loop=is_loop,
-            kind="caustics",
-            rig_id=rig_id,
-            owner_obj=water_obj,
-        )
-    surface_height_img = None
-    if surface_height_path is not None:
-        sh_p = Path(surface_height_path)
-        if sh_p.is_file():
-            surface_height_img = load_or_refresh_exr_single(
-                f"{_MANAGED_IMG_PREFIX}surface_height_{rig_id[:8]}",
-                sh_p,
-                kind="surface_height",
-                rig_id=rig_id,
-                owner_obj=water_obj,
-            )
-    foam_img = None
-    if foam_pattern_first is not None:
-        fp = Path(foam_pattern_first)
-        if fp.is_file():
-            foam_img = load_or_refresh_exr_sequence(
-                f"{_MANAGED_IMG_PREFIX}foam_{rig_id[:8]}",
-                fp,
-                start_frame=start_frame,
-                num_frames=num_frames,
-                is_loop=is_loop,
-                kind="foam",
-                rig_id=rig_id,
-                owner_obj=water_obj,
-            )
+    def _restore_obj_state(snap):
+        if snap is None:
+            return
+        ob = snap["obj"]
+        try:
+            for k in [k for k in list(ob.keys()) if str(k).startswith("hoy_water_")]:
+                if k not in snap["idprops"]:
+                    del ob[k]
+            for k, v in snap["idprops"].items():
+                try:
+                    ob[k] = v
+                except Exception:  # noqa: BLE001
+                    pass
+            if snap["data"] is not None and getattr(ob, "data", None) is not snap["data"]:
+                ob.data = snap["data"]
+            if snap["data_mats"] is not None and snap["data"] is not None:
+                while len(snap["data"].materials) > len(snap["data_mats"]):
+                    snap["data"].materials.pop()
+                for di, dm in enumerate(snap["data_mats"]):
+                    if di < len(snap["data"].materials):
+                        snap["data"].materials[di] = dm
+            for si, slink, smat in snap["slots"]:
+                if si < len(ob.material_slots):
+                    ob.material_slots[si].link = slink
+                    ob.material_slots[si].material = smat
+        except Exception:  # noqa: BLE001
+            pass
 
-    # Clean up previous sun / gobo / floor bindings if switching modes or suns.
     prev_sun = water_obj.get(own_mod.KEY_WATER_SUN_OBJ)
     prev_floor = water_obj.get(own_mod.KEY_WATER_FLOOR_OBJ)
     prev_gobo = water_obj.get(own_mod.KEY_WATER_GOBO_OBJ)
@@ -2535,19 +2705,150 @@ def apply_water_caustic_rig(
     if floor_obj is not None and floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
         existing_floor_mat = floor_obj.get(own_mod.KEY_FLOOR_MANAGED_MAT)
 
-    # Water surface material & optional true displacement subsurf.
+    tx_water_snap = _snap_obj_state(water_obj)
+    tx_floor_snap = _snap_obj_state(floor_obj)
+    tx_prev_floor_snap = _snap_obj_state(prev_floor) if (prev_floor is not None and prev_floor is not floor_obj) else None
+    tx_objs_before = set(bpy.data.objects)
+    tx_mats_before = set(bpy.data.materials)
+    tx_ngs_before = set(bpy.data.node_groups)
     old_water_splice_mat = (
         existing_water_mat
         if (existing_water_mat is not None and bool(existing_water_mat.get("hoy_water_water_splice")))
         else None
     )
-    if splice_into_existing_water:
-        orig_water_mat = cs_mod.resolve_canonical_water_source_material(water_obj)
-        if orig_water_mat is None or getattr(orig_water_mat, "node_tree", None) is None:
-            warnings.append(
-                f"Water '{water_obj.name}' has no node-based source material to splice; "
-                "falling back to generated water material."
+    prev_freed_recv: list = []
+    gobos_to_remove: list = []
+
+    try:
+        # Load/refresh managed EXR sequences.
+        height_img = load_or_refresh_exr_sequence(
+            f"{_MANAGED_IMG_PREFIX}height_{rig_id[:8]}",
+            height_pattern_first,
+            start_frame=start_frame,
+            num_frames=num_frames,
+            is_loop=is_loop,
+            kind="height",
+            rig_id=rig_id,
+            owner_obj=water_obj,
+        )
+        normal_img = load_or_refresh_exr_sequence(
+            f"{_MANAGED_IMG_PREFIX}normal_{rig_id[:8]}",
+            normal_pattern_first,
+            start_frame=start_frame,
+            num_frames=num_frames,
+            is_loop=is_loop,
+            kind="normal",
+            rig_id=rig_id,
+            owner_obj=water_obj,
+        )
+        caustics_img = load_or_refresh_exr_sequence(
+            f"{_MANAGED_IMG_PREFIX}caustics_{rig_id[:8]}",
+            caustics_pattern_first,
+            start_frame=start_frame,
+            num_frames=num_frames,
+            is_loop=is_loop,
+            kind="caustics",
+            rig_id=rig_id,
+            owner_obj=water_obj,
+        )
+        secondary_caustics_img = None
+        if secondary_caustics_pattern_first is not None:
+            secondary_caustics_img = load_or_refresh_exr_sequence(
+                f"{_MANAGED_IMG_PREFIX}caustics2_{rig_id[:8]}",
+                secondary_caustics_pattern_first,
+                start_frame=start_frame,
+                num_frames=num_frames,
+                is_loop=is_loop,
+                kind="caustics",
+                rig_id=rig_id,
+                owner_obj=water_obj,
             )
+        surface_height_img = None
+        if surface_height_path is not None:
+            sh_p = Path(surface_height_path)
+            if sh_p.is_file():
+                surface_height_img = load_or_refresh_exr_single(
+                    f"{_MANAGED_IMG_PREFIX}surface_height_{rig_id[:8]}",
+                    sh_p,
+                    kind="surface_height",
+                    rig_id=rig_id,
+                    owner_obj=water_obj,
+                )
+        foam_img = None
+        if foam_pattern_first is not None:
+            fp = Path(foam_pattern_first)
+            if fp.is_file():
+                foam_img = load_or_refresh_exr_sequence(
+                    f"{_MANAGED_IMG_PREFIX}foam_{rig_id[:8]}",
+                    fp,
+                    start_frame=start_frame,
+                    num_frames=num_frames,
+                    is_loop=is_loop,
+                    kind="foam",
+                    rig_id=rig_id,
+                    owner_obj=water_obj,
+                )
+
+        # Water surface material & optional true displacement subsurf.
+        if splice_into_existing_water:
+            orig_water_mat = cs_mod.resolve_canonical_water_source_material(water_obj)
+            if orig_water_mat is None or getattr(orig_water_mat, "node_tree", None) is None:
+                warnings.append(
+                    f"Water '{water_obj.name}' has no node-based source material to splice; "
+                    "falling back to generated water material."
+                )
+                water_mat = build_water_material(
+                    f"HoY_WaterMat_{rig_id[:8]}",
+                    height_img=height_img,
+                    normal_img=normal_img,
+                    cx=cx,
+                    cy=cy,
+                    domain_size_m=domain_size_m,
+                    mode=mode,
+                    ior=ior,
+                    start_frame=start_frame,
+                    num_frames=num_frames,
+                    is_loop=is_loop,
+                    use_true_displacement=use_true_displacement,
+                    foam_img=foam_img,
+                    foam_strength=foam_strength,
+                    shore_foam_strength=shore_foam_strength,
+                    foam_color=foam_color,
+                    foam_roughness=foam_roughness,
+                    water_shader_style=style_u,
+                    tile_world_xy=tile_world_xy,
+                    offshore_fade_start_m=offshore_fade_start_m,
+                    offshore_fade_end_m=offshore_fade_end_m,
+                    existing_mat=(None if old_water_splice_mat is not None else existing_water_mat),
+                    rig_id=rig_id,
+                )
+            else:
+                water_mat = cs_mod.build_spliced_water_material(
+                    f"HoY_WaterSplice_{rig_id[:8]}",
+                    orig_water_mat=orig_water_mat,
+                    height_img=height_img,
+                    normal_img=normal_img,
+                    cx=cx,
+                    cy=cy,
+                    domain_size_m=domain_size_m,
+                    mode=mode,
+                    ior=ior,
+                    start_frame=start_frame,
+                    num_frames=num_frames,
+                    is_loop=is_loop,
+                    use_true_displacement=use_true_displacement,
+                    water_normal_blend=water_normal_blend,
+                    foam_img=foam_img,
+                    foam_strength=foam_strength,
+                    shore_foam_strength=shore_foam_strength,
+                    foam_color=foam_color,
+                    foam_roughness=foam_roughness,
+                    tile_world_xy=tile_world_xy,
+                    offshore_fade_start_m=offshore_fade_start_m,
+                    offshore_fade_end_m=offshore_fade_end_m,
+                    rig_id=rig_id,
+                )
+        else:
             water_mat = build_water_material(
                 f"HoY_WaterMat_{rig_id[:8]}",
                 height_img=height_img,
@@ -2573,59 +2874,429 @@ def apply_water_caustic_rig(
                 existing_mat=(None if old_water_splice_mat is not None else existing_water_mat),
                 rig_id=rig_id,
             )
+        own_mod.bind_water_managed_material(water_obj, water_mat)
+
+        subsurf_warn = _ensure_water_subsurf(water_obj, enabled=use_true_displacement)
+        if subsurf_warn:
+            warnings.append(subsurf_warn)
+
+        # Refresh or retire any existing managed spray modifier so rebakes stay consistent.
+        if foam_img is not None:
+            from . import fountain_rigs, gn_ripples
+
+            existing_spray_mod = gn_ripples.resolve_spray_modifier_for_rebuild(water_obj)
+            if existing_spray_mod is not None:
+                water_obj[own_mod.KEY_WATER_SPRAY_UID] = int(existing_spray_mod.persistent_uid)
+                gn_ripples.refresh_gn_spray_rig_inputs(
+                    water_obj,
+                    existing_spray_mod,
+                    foam_img=foam_img,
+                    cx=cx,
+                    cy=cy,
+                    domain_size_m=domain_size_m,
+                    mode=mode,
+                    start_frame=start_frame,
+                    num_frames=num_frames,
+                    is_loop=is_loop,
+                    offshore_fade_end_m=offshore_fade_end_m,
+                    tile_world_xy=tile_world_xy,
+                )
+                fountain_rigs._position_impact_ripples_modifier(water_obj)
         else:
-            water_mat = cs_mod.build_spliced_water_material(
-                f"HoY_WaterSplice_{rig_id[:8]}",
-                orig_water_mat=orig_water_mat,
-                height_img=height_img,
-                normal_img=normal_img,
+            existing_spray_mod = own_mod.find_managed_spray_modifier(water_obj)
+            if existing_spray_mod is not None:
+                own_mod.remove_managed_spray_modifier(water_obj)
+                warnings.append(
+                    f"Removed managed spray modifier on '{water_obj.name}' because the applied bake has no foam sequence."
+                )
+            elif (
+                own_mod.has_stored_uid(water_obj, own_mod.KEY_WATER_SPRAY_UID)
+                and own_mod.has_managed_spray_candidate(water_obj)
+            ):
+                warnings.append(
+                    f"Retained managed spray modifier on '{water_obj.name}' because "
+                    f"'{own_mod.KEY_WATER_SPRAY_UID}' is unresolved and the applied bake has no foam sequence; "
+                    f"remove or rebuild the spray rig manually."
+                )
+
+        # Clean up previous receiver splices owned by this rig before rebuilding so toggling modes is spotless.
+        for obj in list(bpy.data.objects):
+            if own_mod.KEY_RECV_SLOT_COUNT in obj or own_mod.KEY_RECV_RIG_ID in obj:
+                _cnt, fm, w_r = own_mod.restore_receiver_slots(obj, rig_id=rig_id, owner_obj=water_obj)
+                prev_freed_recv.extend(fm)
+                warnings.extend(w_r)
+        for mat in list(bpy.data.materials):
+            if (
+                str(mat.get(own_mod.KEY_MAT_SPLICE_RIG_ID, "")) == rig_id
+                and mat.get(own_mod.KEY_MAT_SPLICE_OWNER) is water_obj
+            ):
+                _u, w_u = cs_mod.unsplice_caustics_from_material(
+                    mat, rig_id=rig_id, owner_obj=water_obj, check_owner=True
+                )
+                warnings.extend(w_u)
+
+        gobo_obj = None
+        floor_mat = None
+        released_pairs: set[tuple[int, int]] = set()
+
+        def _release_once(s_obj, f_obj=None, excl_gobo=None) -> None:
+            if s_obj is None:
+                return
+            pair_key = (id(s_obj), id(f_obj) if f_obj is not None else 0)
+            if pair_key in released_pairs:
+                return
+            released_pairs.add(pair_key)
+            warnings.extend(
+                ll_mod.release_sun_floor_exclusion(
+                    s_obj,
+                    floor_obj=f_obj,
+                    owner_obj=water_obj,
+                    rig_id=rig_id,
+                    exclude_gobo=excl_gobo,
+                )
+            )
+
+        from . import _lighting_sync as ls_mod
+
+        if effective_mode == "LIGHT_GOBO":
+            # LIGHT_GOBO leaves floor_obj's material completely untouched!
+            if prev_floor is not None:
+                if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
+                    _restored, w_list = own_mod.restore_floor_binding(prev_floor)
+                    warnings.extend(w_list)
+                    recorded_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
+                    if recorded_sun is not None:
+                        released_pairs.add((id(recorded_sun), id(prev_floor)))
+                elif prev_floor is not floor_obj:
+                    _release_once(prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ), prev_floor, prev_gobo)
+
+            gobo_obj, g_warns = build_or_update_gobo_light(
+                scene,
+                water_obj,
+                floor_obj,
+                rig_id,
+                caustics_img=caustics_img,
+                secondary_caustics_img=secondary_caustics_img,
                 cx=cx,
                 cy=cy,
+                z_water=z_water,
                 domain_size_m=domain_size_m,
+                depth_m=depth_m,
+                dx_m=dx_m,
                 mode=mode,
-                ior=ior,
+                sun_obj=sun_obj,
+                sun_dir_unit=sun_dir_unit,
+                gobo_sun_energy=gobo_sun_energy,
+                gobo_spread_deg=gobo_spread_deg,
+                gobo_auto_sharpness=gobo_auto_sharpness,
                 start_frame=start_frame,
                 num_frames=num_frames,
                 is_loop=is_loop,
-                use_true_displacement=use_true_displacement,
-                water_normal_blend=water_normal_blend,
-                foam_img=foam_img,
-                foam_strength=foam_strength,
-                shore_foam_strength=shore_foam_strength,
-                foam_color=foam_color,
-                foam_roughness=foam_roughness,
+                caustic_strength=caustic_strength,
+                caustic_golden_mix=caustic_golden_mix,
+                caustic_camera_max_peak=caustic_camera_max_peak,
                 tile_world_xy=tile_world_xy,
                 offshore_fade_start_m=offshore_fade_start_m,
                 offshore_fade_end_m=offshore_fade_end_m,
-                rig_id=rig_id,
             )
-    else:
-        water_mat = build_water_material(
-            f"HoY_WaterMat_{rig_id[:8]}",
-            height_img=height_img,
-            normal_img=normal_img,
-            cx=cx,
-            cy=cy,
-            domain_size_m=domain_size_m,
-            mode=mode,
-            ior=ior,
-            start_frame=start_frame,
-            num_frames=num_frames,
-            is_loop=is_loop,
-            use_true_displacement=use_true_displacement,
-            foam_img=foam_img,
-            foam_strength=foam_strength,
-            shore_foam_strength=shore_foam_strength,
-            foam_color=foam_color,
-            foam_roughness=foam_roughness,
-            water_shader_style=style_u,
-            tile_world_xy=tile_world_xy,
-            offshore_fade_start_m=offshore_fade_start_m,
-            offshore_fade_end_m=offshore_fade_end_m,
-            existing_mat=(None if old_water_splice_mat is not None else existing_water_mat),
-            rig_id=rig_id,
-        )
-    own_mod.bind_water_managed_material(water_obj, water_mat)
+            warnings.extend(g_warns)
+            warnings.extend(
+                ls_mod.reassign_rig_sun(
+                    water_obj,
+                    gobo_obj,
+                    floor_obj,
+                    rig_id,
+                    sun_obj,
+                    old_sun_obj=(prev_sun if prev_sun is not sun_obj else None),
+                )
+            )
+
+        elif effective_mode == "GOBO_PLUS_ABSORPTION":
+            if prev_floor is not None and prev_floor is not floor_obj:
+                if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
+                    recorded_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
+                    _r, w_list = own_mod.restore_floor_binding(prev_floor)
+                    warnings.extend(w_list)
+                    if recorded_sun is not None:
+                        released_pairs.add((id(recorded_sun), id(prev_floor)))
+                else:
+                    _release_once(prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ), prev_floor, prev_gobo)
+
+            gobo_obj, g_warns = build_or_update_gobo_light(
+                scene,
+                water_obj,
+                floor_obj,
+                rig_id,
+                caustics_img=caustics_img,
+                secondary_caustics_img=secondary_caustics_img,
+                cx=cx,
+                cy=cy,
+                z_water=z_water,
+                domain_size_m=domain_size_m,
+                depth_m=depth_m,
+                dx_m=dx_m,
+                mode=mode,
+                sun_obj=sun_obj,
+                sun_dir_unit=sun_dir_unit,
+                gobo_sun_energy=gobo_sun_energy,
+                gobo_spread_deg=gobo_spread_deg,
+                gobo_auto_sharpness=gobo_auto_sharpness,
+                start_frame=start_frame,
+                num_frames=num_frames,
+                is_loop=is_loop,
+                caustic_strength=caustic_strength,
+                caustic_golden_mix=caustic_golden_mix,
+                caustic_camera_max_peak=caustic_camera_max_peak,
+                tile_world_xy=tile_world_xy,
+                offshore_fade_start_m=offshore_fade_start_m,
+                offshore_fade_end_m=offshore_fade_end_m,
+            )
+            warnings.extend(g_warns)
+
+            if floor_obj is not None and floor_obj.type == "MESH":
+                if splice_into_existing_material:
+                    # Toggle safety: restore any previous replacement binding before splicing!
+                    if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
+                        _r, w_list = own_mod.restore_floor_binding(floor_obj, defer_sun_release=True)
+                        warnings.extend(w_list)
+                else:
+                    orig_floor_mat = floor_obj.get(own_mod.KEY_FLOOR_ORIG_MAT) if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id else floor_obj.active_material
+                    floor_mat = build_floor_material(
+                        f"HoY_FloorMat_{rig_id[:8]}",
+                        orig_mat=orig_floor_mat,
+                        caustics_img=caustics_img,
+                        secondary_caustics_img=secondary_caustics_img,
+                        secondary_sun_dir_unit=secondary_sun_dir_unit,
+                        secondary_ior=secondary_ior,
+                        cx=cx,
+                        cy=cy,
+                        z_water=z_water,
+                        domain_size_m=domain_size_m,
+                        depth_m=depth_m,
+                        mode=mode,
+                        sun_dir_unit=sun_dir_unit,
+                        ior=ior,
+                        start_frame=start_frame,
+                        num_frames=num_frames,
+                        is_loop=is_loop,
+                        bathymetry_used=bathymetry_used,
+                        caustic_strength=0.0,  # Single modulation rule!
+                        caustic_golden_mix=caustic_golden_mix,
+                        caustic_contrast=caustic_contrast,
+                        caustic_camera_max_peak=caustic_camera_max_peak,
+                        absorption_rgb=absorption_rgb,
+                        absorption_density=absorption_density,
+                        shader_projection_enabled=False,
+                        surface_height_img=surface_height_img,
+                        tile_world_xy=tile_world_xy,
+                        offshore_fade_start_m=offshore_fade_start_m,
+                        offshore_fade_end_m=offshore_fade_end_m,
+                        projection_mode=effective_mode,
+                        owner_obj=water_obj,
+                        existing_mat=existing_floor_mat,
+                        rig_id=rig_id,
+                    )
+                    warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
+            warnings.extend(
+                ls_mod.reassign_rig_sun(
+                    water_obj,
+                    gobo_obj,
+                    floor_obj,
+                    rig_id,
+                    sun_obj,
+                    old_sun_obj=(prev_sun if prev_sun is not sun_obj else None),
+                )
+            )
+
+        else:  # SHADER_PROJECTION
+            # Defer removing existing gobo lights until commit succeeds.
+            if prev_gobo is not None and prev_gobo.get(own_mod.KEY_GOBO_OWNER_OBJ) is water_obj:
+                gobos_to_remove.append(prev_gobo)
+            _floors_old, gobos_old = own_mod.find_rig_objects_for_id(rig_id)
+            for g_old in gobos_old:
+                if g_old.get(own_mod.KEY_GOBO_OWNER_OBJ) is water_obj and g_old not in gobos_to_remove:
+                    gobos_to_remove.append(g_old)
+            if prev_sun is not None:
+                _release_once(prev_sun, prev_floor, prev_gobo)
+            if prev_floor is not None and prev_floor is not floor_obj:
+                if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
+                    _r, w_list = own_mod.restore_floor_binding(prev_floor)
+                    warnings.extend(w_list)
+
+            if floor_obj is not None and floor_obj.type == "MESH":
+                if splice_into_existing_material:
+                    # Toggle safety: restore any previous replacement binding before splicing!
+                    if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
+                        _r, w_list = own_mod.restore_floor_binding(floor_obj)
+                        warnings.extend(w_list)
+                else:
+                    orig_floor_mat = floor_obj.get(own_mod.KEY_FLOOR_ORIG_MAT) if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id else floor_obj.active_material
+                    floor_mat = build_floor_material(
+                        f"HoY_FloorMat_{rig_id[:8]}",
+                        orig_mat=orig_floor_mat,
+                        caustics_img=caustics_img,
+                        secondary_caustics_img=secondary_caustics_img,
+                        secondary_sun_dir_unit=secondary_sun_dir_unit,
+                        secondary_ior=secondary_ior,
+                        cx=cx,
+                        cy=cy,
+                        z_water=z_water,
+                        domain_size_m=domain_size_m,
+                        depth_m=depth_m,
+                        mode=mode,
+                        sun_dir_unit=sun_dir_unit,
+                        ior=ior,
+                        start_frame=start_frame,
+                        num_frames=num_frames,
+                        is_loop=is_loop,
+                        bathymetry_used=bathymetry_used,
+                        caustic_strength=caustic_strength,
+                        caustic_golden_mix=caustic_golden_mix,
+                        caustic_contrast=caustic_contrast,
+                        caustic_camera_max_peak=caustic_camera_max_peak,
+                        absorption_rgb=absorption_rgb,
+                        absorption_density=absorption_density,
+                        shader_projection_enabled=True,
+                        surface_height_img=surface_height_img,
+                        tile_world_xy=tile_world_xy,
+                        offshore_fade_start_m=offshore_fade_start_m,
+                        offshore_fade_end_m=offshore_fade_end_m,
+                        projection_mode=effective_mode,
+                        owner_obj=water_obj,
+                        existing_mat=existing_floor_mat,
+                        rig_id=rig_id,
+                    )
+                    warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
+            else:
+                warnings.append(
+                    f"No Floor object set for SHADER_PROJECTION on '{water_obj.name}'; applied water shader only (no floor caustics created)."
+                )
+
+        # Apply non-destructive caustic splices using the single authoritative preflight plan.
+        spliced_materials_count = 0
+        if wants_splice:
+            need_full = bool(
+                (splice_into_existing_material and floor_proj_en)
+                or receiver_collection is not None
+                or bool(target_materials)
+            )
+            need_absorb = bool(splice_into_existing_material and effective_mode == "GOBO_PLUS_ABSORPTION")
+
+            splice_ng_full = None
+            if need_full:
+                splice_ng_full = cs_mod.build_caustic_splice_node_group(
+                    f"HoY_CausticSplice_{rig_id[:8]}",
+                    rig_id=rig_id,
+                    owner_obj=water_obj,
+                    caustics_img=caustics_img,
+                    secondary_caustics_img=secondary_caustics_img,
+                    cx=cx,
+                    cy=cy,
+                    z_water=z_water,
+                    domain_size_m=domain_size_m,
+                    depth_m=depth_m,
+                    mode=mode,
+                    sun_dir_unit=sun_dir_unit,
+                    secondary_sun_dir_unit=secondary_sun_dir_unit,
+                    ior=ior,
+                    secondary_ior=secondary_ior,
+                    start_frame=start_frame,
+                    num_frames=num_frames,
+                    is_loop=is_loop,
+                    bathymetry_used=bathymetry_used,
+                    projection_mode=effective_mode,
+                    caustic_strength=caustic_strength,
+                    caustic_golden_mix=caustic_golden_mix,
+                    caustic_contrast=caustic_contrast,
+                    caustic_camera_max_peak=caustic_camera_max_peak,
+                    absorption_rgb=absorption_rgb,
+                    absorption_density=absorption_density,
+                    splice_apply_absorption=splice_apply_absorption,
+                    shader_projection_enabled=True,
+                    surface_height_img=surface_height_img,
+                    tile_world_xy=tile_world_xy,
+                    offshore_fade_start_m=offshore_fade_start_m,
+                    offshore_fade_end_m=offshore_fade_end_m,
+                )
+
+            splice_ng_absorb = None
+            if need_absorb:
+                splice_ng_absorb = cs_mod.build_caustic_splice_node_group(
+                    f"HoY_CausticAbsorbSplice_{rig_id[:8]}",
+                    rig_id=rig_id,
+                    owner_obj=water_obj,
+                    caustics_img=caustics_img,
+                    secondary_caustics_img=secondary_caustics_img,
+                    cx=cx,
+                    cy=cy,
+                    z_water=z_water,
+                    domain_size_m=domain_size_m,
+                    depth_m=depth_m,
+                    mode=mode,
+                    sun_dir_unit=sun_dir_unit,
+                    secondary_sun_dir_unit=secondary_sun_dir_unit,
+                    ior=ior,
+                    secondary_ior=secondary_ior,
+                    start_frame=start_frame,
+                    num_frames=num_frames,
+                    is_loop=is_loop,
+                    bathymetry_used=bathymetry_used,
+                    projection_mode=effective_mode,
+                    caustic_strength=0.0,  # Single modulation rule!
+                    caustic_golden_mix=caustic_golden_mix,
+                    caustic_contrast=caustic_contrast,
+                    caustic_camera_max_peak=caustic_camera_max_peak,
+                    absorption_rgb=absorption_rgb,
+                    absorption_density=absorption_density,
+                    splice_apply_absorption=splice_apply_absorption,
+                    shader_projection_enabled=False,
+                    surface_height_img=surface_height_img,
+                    tile_world_xy=tile_world_xy,
+                    offshore_fade_start_m=offshore_fade_start_m,
+                    offshore_fade_end_m=offshore_fade_end_m,
+                )
+
+            spliced_materials_count, sp_warns = cs_mod.apply_receiver_splices(
+                water_obj=water_obj,
+                floor_obj=floor_obj,
+                rig_id=rig_id,
+                splice_floor=splice_floor_now,
+                floor_shader_projection=floor_proj_en,
+                receiver_collection=receiver_collection,
+                target_materials=target_materials,
+                splice_ng_full=splice_ng_full,
+                splice_ng_absorb=splice_ng_absorb,
+                assignments=receiver_assignments,
+                plan_warnings=receiver_plan_warnings,
+            )
+            warnings.extend(sp_warns)
+
+        water_obj[own_mod.KEY_WATER_FLOOR_OBJ] = floor_obj
+        water_obj[own_mod.KEY_WATER_GOBO_OBJ] = gobo_obj
+        water_obj[own_mod.KEY_WATER_SUN_OBJ] = sun_obj if effective_mode != "SHADER_PROJECTION" else None
+    except Exception:
+        # Transactional rollback: restore snapshots and purge newly created unused managed datablocks.
+        _restore_obj_state(tx_water_snap)
+        _restore_obj_state(tx_floor_snap)
+        _restore_obj_state(tx_prev_floor_snap)
+        for ob in list(bpy.data.objects):
+            if ob not in tx_objs_before and ob.get(own_mod.KEY_GOBO_RIG_ID) == rig_id:
+                own_mod._remove_obj_and_light(ob)
+        for mat in list(bpy.data.materials):
+            if mat not in tx_mats_before and bool(mat.get(own_mod.KEY_MAT_MANAGED)):
+                try:
+                    if mat.users == 0:
+                        bpy.data.materials.remove(mat)
+                except ReferenceError:
+                    pass
+        for ng in list(bpy.data.node_groups):
+            if ng not in tx_ngs_before:
+                own_mod._remove_ng_if_unused(ng)
+        raise
+
+    # Commit phase: clean up superseded gobos, materials, and unused splice node groups.
+    for g_old in gobos_to_remove:
+        own_mod._remove_obj_and_light(g_old)
     if old_water_splice_mat is not None and old_water_splice_mat is not water_mat:
         try:
             if old_water_splice_mat.users == 0:
@@ -2635,403 +3306,14 @@ def apply_water_caustic_rig(
                         water_mat.name = f"HoY_WaterSplice_{rig_id[:8]}"
         except ReferenceError:
             pass
-
-    subsurf_warn = _ensure_water_subsurf(water_obj, enabled=use_true_displacement)
-    if subsurf_warn:
-        warnings.append(subsurf_warn)
-
-    # Refresh or retire any existing managed spray modifier so rebakes stay consistent.
-    if foam_img is not None:
-        from . import fountain_rigs, gn_ripples
-
-        existing_spray_mod = gn_ripples.resolve_spray_modifier_for_rebuild(water_obj)
-        if existing_spray_mod is not None:
-            water_obj[own_mod.KEY_WATER_SPRAY_UID] = int(existing_spray_mod.persistent_uid)
-            gn_ripples.refresh_gn_spray_rig_inputs(
-                water_obj,
-                existing_spray_mod,
-                foam_img=foam_img,
-                cx=cx,
-                cy=cy,
-                domain_size_m=domain_size_m,
-                mode=mode,
-                start_frame=start_frame,
-                num_frames=num_frames,
-                is_loop=is_loop,
-                offshore_fade_end_m=offshore_fade_end_m,
-                tile_world_xy=tile_world_xy,
-            )
-            fountain_rigs._position_impact_ripples_modifier(water_obj)
-    else:
-        existing_spray_mod = own_mod.find_managed_spray_modifier(water_obj)
-        if existing_spray_mod is not None:
-            own_mod.remove_managed_spray_modifier(water_obj)
-            warnings.append(
-                f"Removed managed spray modifier on '{water_obj.name}' because the applied bake has no foam sequence."
-            )
-        elif (
-            own_mod.has_stored_uid(water_obj, own_mod.KEY_WATER_SPRAY_UID)
-            and own_mod.has_managed_spray_candidate(water_obj)
-        ):
-            warnings.append(
-                f"Retained managed spray modifier on '{water_obj.name}' because "
-                f"'{own_mod.KEY_WATER_SPRAY_UID}' is unresolved and the applied bake has no foam sequence; "
-                f"remove or rebuild the spray rig manually."
-            )
-
-    # Clean up previous receiver splices owned by this rig before rebuilding so toggling modes is spotless.
-    prev_freed_recv: list = []
-    for obj in list(bpy.data.objects):
-        if own_mod.KEY_RECV_SLOT_COUNT in obj or own_mod.KEY_RECV_RIG_ID in obj:
-            _cnt, fm, w_r = own_mod.restore_receiver_slots(obj, rig_id=rig_id, owner_obj=water_obj)
-            prev_freed_recv.extend(fm)
-            warnings.extend(w_r)
-    for mat in list(bpy.data.materials):
-        if (
-            str(mat.get(own_mod.KEY_MAT_SPLICE_RIG_ID, "")) == rig_id
-            and mat.get(own_mod.KEY_MAT_SPLICE_OWNER) is water_obj
-        ):
-            _u, w_u = cs_mod.unsplice_caustics_from_material(
-                mat, rig_id=rig_id, owner_obj=water_obj, check_owner=True
-            )
-            warnings.extend(w_u)
     for mat in prev_freed_recv:
         try:
             if bool(mat.get(own_mod.KEY_MAT_MANAGED)) and mat.users == 0:
                 bpy.data.materials.remove(mat)
         except ReferenceError:
             pass
-
-    gobo_obj = None
-    floor_mat = None
-    released_pairs: set[tuple[int, int]] = set()
-
-    def _release_once(s_obj, f_obj=None, excl_gobo=None) -> None:
-        if s_obj is None:
-            return
-        pair_key = (id(s_obj), id(f_obj) if f_obj is not None else 0)
-        if pair_key in released_pairs:
-            return
-        released_pairs.add(pair_key)
-        warnings.extend(
-            ll_mod.release_sun_floor_exclusion(
-                s_obj,
-                floor_obj=f_obj,
-                owner_obj=water_obj,
-                rig_id=rig_id,
-                exclude_gobo=excl_gobo,
-            )
-        )
-
-    if effective_mode == "LIGHT_GOBO":
-        # LIGHT_GOBO leaves floor_obj's material completely untouched!
-        if prev_floor is not None:
-            if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                _restored, w_list = own_mod.restore_floor_binding(prev_floor)
-                warnings.extend(w_list)
-                recorded_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
-                if recorded_sun is not None:
-                    released_pairs.add((id(recorded_sun), id(prev_floor)))
-            elif prev_floor is not floor_obj:
-                _release_once(prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ), prev_floor, prev_gobo)
-        if prev_sun is not None and prev_sun is not sun_obj:
-            _release_once(prev_sun, (floor_obj if prev_floor is floor_obj else None), prev_gobo)
-
-        gobo_obj, g_warns = build_or_update_gobo_light(
-            scene,
-            water_obj,
-            floor_obj,
-            rig_id,
-            caustics_img=caustics_img,
-            secondary_caustics_img=secondary_caustics_img,
-            cx=cx,
-            cy=cy,
-            z_water=z_water,
-            domain_size_m=domain_size_m,
-            depth_m=depth_m,
-            dx_m=dx_m,
-            mode=mode,
-            sun_obj=sun_obj,
-            sun_dir_unit=sun_dir_unit,
-            gobo_sun_energy=gobo_sun_energy,
-            gobo_spread_deg=gobo_spread_deg,
-            gobo_auto_sharpness=gobo_auto_sharpness,
-            start_frame=start_frame,
-            num_frames=num_frames,
-            is_loop=is_loop,
-            caustic_strength=caustic_strength,
-            caustic_golden_mix=caustic_golden_mix,
-            caustic_camera_max_peak=caustic_camera_max_peak,
-            tile_world_xy=tile_world_xy,
-            offshore_fade_start_m=offshore_fade_start_m,
-            offshore_fade_end_m=offshore_fade_end_m,
-        )
-        warnings.extend(g_warns)
-        if sun_obj is not None and floor_obj is not None:
-            warnings.extend(
-                ll_mod.attach_sun_floor_exclusion(sun_obj, floor_obj, rig_id, owner_obj=water_obj)
-            )
-
-    elif effective_mode == "GOBO_PLUS_ABSORPTION":
-        if prev_floor is not None and prev_floor is not floor_obj:
-            if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                recorded_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
-                _r, w_list = own_mod.restore_floor_binding(prev_floor)
-                warnings.extend(w_list)
-                if recorded_sun is not None:
-                    released_pairs.add((id(recorded_sun), id(prev_floor)))
-            else:
-                _release_once(prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ), prev_floor, prev_gobo)
-        if prev_sun is not None and prev_sun is not sun_obj:
-            _release_once(prev_sun, (floor_obj if prev_floor is floor_obj else None), prev_gobo)
-
-        gobo_obj, g_warns = build_or_update_gobo_light(
-            scene,
-            water_obj,
-            floor_obj,
-            rig_id,
-            caustics_img=caustics_img,
-            secondary_caustics_img=secondary_caustics_img,
-            cx=cx,
-            cy=cy,
-            z_water=z_water,
-            domain_size_m=domain_size_m,
-            depth_m=depth_m,
-            dx_m=dx_m,
-            mode=mode,
-            sun_obj=sun_obj,
-            sun_dir_unit=sun_dir_unit,
-            gobo_sun_energy=gobo_sun_energy,
-            gobo_spread_deg=gobo_spread_deg,
-            gobo_auto_sharpness=gobo_auto_sharpness,
-            start_frame=start_frame,
-            num_frames=num_frames,
-            is_loop=is_loop,
-            caustic_strength=caustic_strength,
-            caustic_golden_mix=caustic_golden_mix,
-            caustic_camera_max_peak=caustic_camera_max_peak,
-            tile_world_xy=tile_world_xy,
-            offshore_fade_start_m=offshore_fade_start_m,
-            offshore_fade_end_m=offshore_fade_end_m,
-        )
-        warnings.extend(g_warns)
-
-        if floor_obj is not None and floor_obj.type == "MESH":
-            if splice_into_existing_material:
-                # Toggle safety: restore any previous replacement binding before splicing!
-                if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                    _r, w_list = own_mod.restore_floor_binding(floor_obj, defer_sun_release=True)
-                    warnings.extend(w_list)
-            else:
-                orig_floor_mat = floor_obj.get(own_mod.KEY_FLOOR_ORIG_MAT) if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id else floor_obj.active_material
-                floor_mat = build_floor_material(
-                    f"HoY_FloorMat_{rig_id[:8]}",
-                    orig_mat=orig_floor_mat,
-                    caustics_img=caustics_img,
-                    secondary_caustics_img=secondary_caustics_img,
-                    secondary_sun_dir_unit=secondary_sun_dir_unit,
-                    cx=cx,
-                    cy=cy,
-                    z_water=z_water,
-                    domain_size_m=domain_size_m,
-                    depth_m=depth_m,
-                    mode=mode,
-                    sun_dir_unit=sun_dir_unit,
-                    ior=ior,
-                    start_frame=start_frame,
-                    num_frames=num_frames,
-                    is_loop=is_loop,
-                    bathymetry_used=bathymetry_used,
-                    caustic_strength=0.0,  # Single modulation rule!
-                    caustic_golden_mix=caustic_golden_mix,
-                    caustic_contrast=caustic_contrast,
-                    caustic_camera_max_peak=caustic_camera_max_peak,
-                    absorption_rgb=absorption_rgb,
-                    absorption_density=absorption_density,
-                    shader_projection_enabled=False,
-                    surface_height_img=surface_height_img,
-                    tile_world_xy=tile_world_xy,
-                    offshore_fade_start_m=offshore_fade_start_m,
-                    offshore_fade_end_m=offshore_fade_end_m,
-                    projection_mode=effective_mode,
-                    owner_obj=water_obj,
-                    existing_mat=existing_floor_mat,
-                    rig_id=rig_id,
-                )
-                warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
-            if sun_obj is not None:
-                warnings.extend(
-                    ll_mod.attach_sun_floor_exclusion(sun_obj, floor_obj, rig_id, owner_obj=water_obj)
-                )
-
-    else:  # SHADER_PROJECTION
-        # Remove any existing gobo light owned by this rig and restore sun Light Linking.
-        if prev_gobo is not None and prev_gobo.get(own_mod.KEY_GOBO_OWNER_OBJ) is water_obj:
-            own_mod._remove_obj_and_light(prev_gobo)
-        _floors_old, gobos_old = own_mod.find_rig_objects_for_id(rig_id)
-        for g_old in gobos_old:
-            if g_old.get(own_mod.KEY_GOBO_OWNER_OBJ) is water_obj:
-                own_mod._remove_obj_and_light(g_old)
-        if prev_sun is not None:
-            _release_once(prev_sun, prev_floor, prev_gobo)
-        if prev_floor is not None and prev_floor is not floor_obj:
-            if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                _r, w_list = own_mod.restore_floor_binding(prev_floor)
-                warnings.extend(w_list)
-
-        if floor_obj is not None and floor_obj.type == "MESH":
-            if splice_into_existing_material:
-                # Toggle safety: restore any previous replacement binding before splicing!
-                if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                    _r, w_list = own_mod.restore_floor_binding(floor_obj)
-                    warnings.extend(w_list)
-            else:
-                orig_floor_mat = floor_obj.get(own_mod.KEY_FLOOR_ORIG_MAT) if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id else floor_obj.active_material
-                floor_mat = build_floor_material(
-                    f"HoY_FloorMat_{rig_id[:8]}",
-                    orig_mat=orig_floor_mat,
-                    caustics_img=caustics_img,
-                    secondary_caustics_img=secondary_caustics_img,
-                    secondary_sun_dir_unit=secondary_sun_dir_unit,
-                    cx=cx,
-                    cy=cy,
-                    z_water=z_water,
-                    domain_size_m=domain_size_m,
-                    depth_m=depth_m,
-                    mode=mode,
-                    sun_dir_unit=sun_dir_unit,
-                    ior=ior,
-                    start_frame=start_frame,
-                    num_frames=num_frames,
-                    is_loop=is_loop,
-                    bathymetry_used=bathymetry_used,
-                    caustic_strength=caustic_strength,
-                    caustic_golden_mix=caustic_golden_mix,
-                    caustic_contrast=caustic_contrast,
-                    caustic_camera_max_peak=caustic_camera_max_peak,
-                    absorption_rgb=absorption_rgb,
-                    absorption_density=absorption_density,
-                    shader_projection_enabled=True,
-                    surface_height_img=surface_height_img,
-                    tile_world_xy=tile_world_xy,
-                    offshore_fade_start_m=offshore_fade_start_m,
-                    offshore_fade_end_m=offshore_fade_end_m,
-                    projection_mode=effective_mode,
-                    owner_obj=water_obj,
-                    existing_mat=existing_floor_mat,
-                    rig_id=rig_id,
-                )
-                warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
-        else:
-            warnings.append(
-                f"No Floor object set for SHADER_PROJECTION on '{water_obj.name}'; applied water shader only (no floor caustics created)."
-            )
-
-    # Apply non-destructive caustic splices to floor, receiver_collection, and/or target_materials.
-    spliced_materials_count = 0
-    if wants_splice:
-        floor_proj_en = (effective_mode == "SHADER_PROJECTION")
-        need_full = bool(
-            (splice_into_existing_material and floor_proj_en)
-            or receiver_collection is not None
-            or (target_materials is not None and len(list(target_materials)) > 0)
-        )
-        need_absorb = bool(splice_into_existing_material and effective_mode == "GOBO_PLUS_ABSORPTION")
-
-        splice_ng_full = None
-        if need_full:
-            splice_ng_full = cs_mod.build_caustic_splice_node_group(
-                f"HoY_CausticSplice_{rig_id[:8]}",
-                rig_id=rig_id,
-                owner_obj=water_obj,
-                caustics_img=caustics_img,
-                secondary_caustics_img=secondary_caustics_img,
-                cx=cx,
-                cy=cy,
-                z_water=z_water,
-                domain_size_m=domain_size_m,
-                depth_m=depth_m,
-                mode=mode,
-                sun_dir_unit=sun_dir_unit,
-                secondary_sun_dir_unit=secondary_sun_dir_unit,
-                ior=ior,
-                start_frame=start_frame,
-                num_frames=num_frames,
-                is_loop=is_loop,
-                bathymetry_used=bathymetry_used,
-                projection_mode=effective_mode,
-                caustic_strength=caustic_strength,
-                caustic_golden_mix=caustic_golden_mix,
-                caustic_contrast=caustic_contrast,
-                caustic_camera_max_peak=caustic_camera_max_peak,
-                absorption_rgb=absorption_rgb,
-                absorption_density=absorption_density,
-                splice_apply_absorption=splice_apply_absorption,
-                shader_projection_enabled=True,
-                surface_height_img=surface_height_img,
-                tile_world_xy=tile_world_xy,
-                offshore_fade_start_m=offshore_fade_start_m,
-                offshore_fade_end_m=offshore_fade_end_m,
-            )
-
-        splice_ng_absorb = None
-        if need_absorb:
-            splice_ng_absorb = cs_mod.build_caustic_splice_node_group(
-                f"HoY_CausticAbsorbSplice_{rig_id[:8]}",
-                rig_id=rig_id,
-                owner_obj=water_obj,
-                caustics_img=caustics_img,
-                secondary_caustics_img=secondary_caustics_img,
-                cx=cx,
-                cy=cy,
-                z_water=z_water,
-                domain_size_m=domain_size_m,
-                depth_m=depth_m,
-                mode=mode,
-                sun_dir_unit=sun_dir_unit,
-                secondary_sun_dir_unit=secondary_sun_dir_unit,
-                ior=ior,
-                start_frame=start_frame,
-                num_frames=num_frames,
-                is_loop=is_loop,
-                bathymetry_used=bathymetry_used,
-                projection_mode=effective_mode,
-                caustic_strength=0.0,  # Single modulation rule!
-                caustic_golden_mix=caustic_golden_mix,
-                caustic_contrast=caustic_contrast,
-                caustic_camera_max_peak=caustic_camera_max_peak,
-                absorption_rgb=absorption_rgb,
-                absorption_density=absorption_density,
-                splice_apply_absorption=splice_apply_absorption,
-                shader_projection_enabled=False,
-                surface_height_img=surface_height_img,
-                tile_world_xy=tile_world_xy,
-                offshore_fade_start_m=offshore_fade_start_m,
-                offshore_fade_end_m=offshore_fade_end_m,
-            )
-
-        # Notice: for LIGHT_GOBO, splice_into_existing_material leaves floor untouched.
-        splice_floor_now = bool(splice_into_existing_material and effective_mode != "LIGHT_GOBO")
-        spliced_materials_count, sp_warns = cs_mod.apply_receiver_splices(
-            water_obj=water_obj,
-            floor_obj=floor_obj,
-            rig_id=rig_id,
-            splice_floor=splice_floor_now,
-            floor_shader_projection=floor_proj_en,
-            receiver_collection=receiver_collection,
-            target_materials=target_materials,
-            splice_ng_full=splice_ng_full,
-            splice_ng_absorb=splice_ng_absorb,
-        )
-        warnings.extend(sp_warns)
-
-    # Clean up any now-unused splice node groups for this rig (e.g. toggled absorb <-> full).
     for ng in list(bpy.data.node_groups):
         own_mod._remove_ng_if_unused(ng)
-
-    water_obj[own_mod.KEY_WATER_FLOOR_OBJ] = floor_obj
-    water_obj[own_mod.KEY_WATER_GOBO_OBJ] = gobo_obj
-    water_obj[own_mod.KEY_WATER_SUN_OBJ] = sun_obj if effective_mode != "SHADER_PROJECTION" else None
 
     from . import fountain_rigs
 

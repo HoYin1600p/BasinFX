@@ -58,6 +58,46 @@ def _resolve_custom_center_xy(props) -> tuple[float, float] | None:
     return (cx, cy)
 
 
+def _warn_if_bake_center_mismatch(
+    operator,
+    props,
+    manifest: dict,
+    cx: float,
+    cy: float,
+    *,
+    water_obj=None,
+    label: str = "Domain",
+) -> bool:
+    obj = water_obj if water_obj is not None else getattr(props, "water_object", None)
+    if obj is None:
+        return False
+    bake_gen = obj.get("hoy_water_bake_gen_id")
+    bake_cxy = obj.get("hoy_water_bake_center_xy")
+    manifest_gen = str(manifest.get("generation_id", ""))
+    if (
+        not manifest_gen
+        or bake_gen != manifest_gen
+        or bake_cxy is None
+        or len(bake_cxy) != 2
+    ):
+        return False
+    try:
+        bx, by = float(bake_cxy[0]), float(bake_cxy[1])
+        cx_f, cy_f = float(cx), float(cy)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(bx) and math.isfinite(by) and math.isfinite(cx_f) and math.isfinite(cy_f)):
+        return False
+    if math.hypot(cx_f - bx, cy_f - by) > 1e-3:
+        operator.report(
+            {"WARNING"},
+            f"{label} center ({cx_f:.3f}, {cy_f:.3f}) differs from bake center "
+            f"({bx:.3f}, {by:.3f}) for generation {manifest_gen[:8]}.",
+        )
+        return True
+    return False
+
+
 def _resolve_caustics_max_peak(props, cfg_mod) -> float | None:
     raw = float(props.caustics_max_peak)
     if not math.isfinite(raw):
@@ -652,6 +692,18 @@ class HOY_OT_apply_water_caustic_rig(bpy.types.Operator):
                 caustic_camera_max_peak=float(props.caustic_camera_max_peak),
                 fix_open_sheet_normals=bool(props.auto_fix_open_water_normals),
             )
+            cx, cy, _zw = shader_nodes.resolve_domain_center_and_z(
+                water_obj, center_xy=custom_center_xy
+            )
+            _warn_if_bake_center_mismatch(
+                self,
+                props,
+                manifest,
+                cx,
+                cy,
+                water_obj=water_obj,
+                label="Rig domain",
+            )
             for w in res["warnings"]:
                 self.report({"WARNING"}, w)
             spliced_cnt = int(res.get("spliced_materials_count", 0))
@@ -785,20 +837,6 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
             cx, cy, _zw = shader_nodes.resolve_domain_center_and_z(
                 target, center_xy=custom_center_xy
             )
-            bake_gen = target.get("hoy_water_bake_gen_id")
-            bake_cxy = target.get("hoy_water_bake_center_xy")
-            if (
-                bake_gen == str(manifest.get("generation_id", ""))
-                and bake_cxy is not None
-                and len(bake_cxy) == 2
-            ):
-                bx, by = float(bake_cxy[0]), float(bake_cxy[1])
-                if math.hypot(cx - bx, cy - by) > 1e-3:
-                    self.report(
-                        {"WARNING"},
-                        f"Spray domain center ({cx:.3f}, {cy:.3f}) differs from bake center "
-                        f"({bx:.3f}, {by:.3f}) for generation {str(bake_gen)[:8]}.",
-                    )
             mod = gn_ripples.build_gn_spray_rig(
                 target,
                 foam_img=foam_img,
@@ -815,6 +853,15 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
                 droplet_radius=float(props.spray_droplet_radius),
                 offshore_fade_end_m=float(props.offshore_fade_end_m),
                 tile_world_xy=bool(props.tile_world_xy),
+            )
+            _warn_if_bake_center_mismatch(
+                self,
+                props,
+                manifest,
+                cx,
+                cy,
+                water_obj=target,
+                label="Spray domain",
             )
             if max_splash is not None and max_splash < float(props.spray_threshold):
                 self.report(

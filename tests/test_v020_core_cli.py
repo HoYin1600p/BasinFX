@@ -41,12 +41,14 @@ from hoy_water_caustics import (  # noqa: E402
 from hoy_water_caustics.caustics import FrameOpticsStepper  # noqa: E402
 from hoy_water_caustics.exr_io import (  # noqa: E402
     BakeSession,
+    ExrIOError,
     RelightSession,
     bake_sequence_to_dir,
     read_exr,
     relight_sequence_from_dir,
     write_exr,
 )
+from hoy_water_caustics._manifest import compute_file_sha256  # noqa: E402
 from hoy_water_caustics.foam import FoamAccumulator  # noqa: E402
 from hoy_water_caustics.solver import IncrementalWaveSimulator  # noqa: E402
 
@@ -676,6 +678,385 @@ class TestF5RelightSessionAndCli(unittest.TestCase):
                     sess_cm.request_cancel()
             self.assertEqual(sess_cm.state, "COMPLETE")
             self.assertTrue((commit_out / "manifest.json").is_file())
+
+
+class TestRound1CoreCliRegressions(unittest.TestCase):
+    @staticmethod
+    def _write_custom_exr(
+        path: Path,
+        arr: np.ndarray,
+        *,
+        channelnames: tuple[str, ...],
+        extra_attribs: dict[str, object],
+    ) -> None:
+        import OpenImageIO as oiio
+
+        arr32 = np.ascontiguousarray(arr, dtype=np.float32)
+        if arr32.ndim == 2:
+            h, w = arr32.shape
+            c = 1
+            buf = arr32.reshape((h, w, 1))
+        else:
+            h, w, c = arr32.shape
+            buf = arr32
+        spec = oiio.ImageSpec(w, h, c, oiio.FLOAT)
+        spec.channelnames = channelnames
+        spec.attribute("oiio:ColorSpace", "Linear")
+        spec.attribute("compression", "zips")
+        for key, value in extra_attribs.items():
+            spec.attribute(key, value)
+        out = oiio.ImageOutput.create(str(path))
+        assert out is not None
+        assert out.open(str(path), spec)
+        assert out.write_image(buf)
+        assert out.close()
+
+    def test_missing_and_directory_bathymetry_raise_exr_io_error_and_exit_3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            missing = tdir / "does_not_exist.exr"
+            bathy_dir = tdir / "bathy_dir"
+            bathy_dir.mkdir()
+            valid_bathy = tdir / "valid_bathy.exr"
+            write_exr(valid_bathy, np.full((16, 16), 1.1, dtype=np.float32))
+
+            # Direct compute_file_sha256 safety
+            for bad_path in (missing, bathy_dir):
+                with self.assertRaises(ExrIOError):
+                    compute_file_sha256(bad_path)
+
+            cfg = SimulationConfig(
+                resolution=16,
+                num_frames=1,
+                warmup_frames=0,
+                rays_per_cell_axis=1,
+                dispersion=False,
+                initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+                rain=EmitterRainConfig(enabled=False),
+            )
+            # BakeSession API & CLI
+            for bad_path in (missing, bathy_dir):
+                with self.assertRaises(ExrIOError):
+                    BakeSession(cfg, tdir / "bake_out_err", bathymetry_path=bad_path)
+                rc, _out, err = _run_cli([
+                    "bake",
+                    "--resolution", "16",
+                    "--num-frames", "1",
+                    "--warmup-frames", "0",
+                    "--rays-per-cell", "1",
+                    "--bathymetry", str(bad_path),
+                    "--out", str(tdir / "cli_bake_err"),
+                    "--quiet",
+                ])
+                self.assertEqual(rc, 3, f"Expected exit 3 for bake --bathymetry {bad_path}: {err}")
+
+            # RelightSession API & CLI on a valid bathymetry bake
+            src_b = tdir / "src_b"
+            bake_sequence_to_dir(cfg, src_b, bathymetry_path=valid_bathy)
+            for bad_path in (missing, bathy_dir):
+                with self.assertRaises(ExrIOError):
+                    RelightSession(src_b, tdir / "rel_out_err", bathymetry_path=bad_path)
+                rc, _out, err = _run_cli([
+                    "bake",
+                    "--relight-from", str(src_b),
+                    "--bathymetry", str(bad_path),
+                    "--out", str(tdir / "cli_rel_err"),
+                    "--quiet",
+                ])
+                self.assertEqual(rc, 3, f"Expected exit 3 for relight --bathymetry {bad_path}: {err}")
+
+    def test_relight_negated_booleans_exit_2_and_no_caustics_max_peak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cfg = SimulationConfig(
+                resolution=16,
+                num_frames=2,
+                warmup_frames=0,
+                rays_per_cell_axis=1,
+                dispersion=False,
+                caustics_max_peak=8.0,
+                initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+                rain=EmitterRainConfig(enabled=False),
+            )
+            src = tdir / "src"
+            m_src = bake_sequence_to_dir(cfg, src)
+            self.assertEqual(m_src["config"]["caustics_max_peak"], 8.0)
+
+            for flag in ("--no-loop", "--no-auto-substep", "--no-spectrum", "--no-rain", "--no-jet", "--no-wake"):
+                rc, _out, err = _run_cli([
+                    "bake",
+                    "--relight-from", str(src),
+                    "--out", str(tdir / f"bad_{flag.lstrip('-')}"),
+                    flag,
+                    "--quiet",
+                ])
+                self.assertEqual(rc, 2, f"Expected exit 2 for {flag}, got {rc}: {err}")
+                self.assertIn(flag, err)
+
+            for flag in ("--loop", "--auto-substep", "--spectrum", "--rain", "--jet"):
+                rc, _out, err = _run_cli([
+                    "bake",
+                    "--relight-from", str(src),
+                    "--out", str(tdir / f"bad_pos_{flag.lstrip('-')}"),
+                    flag,
+                    "--quiet",
+                ])
+                self.assertEqual(rc, 2, f"Expected exit 2 for {flag}, got {rc}: {err}")
+                self.assertIn(flag, err)
+
+            # Mutual exclusion for --caustics-max-peak / --no-caustics-max-peak
+            rc, _out, _err = _run_cli([
+                "bake",
+                "--relight-from", str(src),
+                "--out", str(tdir / "bad_peak_combo"),
+                "--caustics-max-peak", "10.0",
+                "--no-caustics-max-peak",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 2)
+            rc, _out, _err = _run_cli([
+                "bake",
+                "--resolution", "16",
+                "--num-frames", "1",
+                "--warmup-frames", "0",
+                "--rays-per-cell", "1",
+                "--caustics-max-peak", "10.0",
+                "--no-caustics-max-peak",
+                "--out", str(tdir / "bad_bake_peak_combo"),
+                "--quiet",
+            ])
+            self.assertEqual(rc, 2)
+
+            # --no-caustics-max-peak clears inherited cap during relight
+            cleared = tdir / "cleared"
+            rc, _out, err = _run_cli([
+                "bake",
+                "--relight-from", str(src),
+                "--out", str(cleared),
+                "--no-caustics-max-peak",
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0, err)
+            m_clr = json.loads((cleared / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIsNone(m_clr["config"]["caustics_max_peak"])
+
+    def test_relight_strict_exr_header_validation_before_reading_pixels(self) -> None:
+        import OpenImageIO as oiio
+
+        cfg = SimulationConfig(
+            resolution=16,
+            num_frames=1,
+            warmup_frames=0,
+            rays_per_cell_axis=1,
+            dispersion=False,
+            initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+            rain=EmitterRainConfig(enabled=False),
+            foam=FoamConfig(enabled=True, steepness_threshold=0.08, curvature_threshold=1.5),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src = tdir / "src"
+            m_src = bake_sequence_to_dir(cfg, src)
+            gen_id = m_src["generation_id"]
+            h_orig, _ = read_exr(src / "height_0001.exr")
+            f_orig, _ = read_exr(src / "foam_0001.exr")
+
+            def _assert_rejected_without_pixel_read(case_name: str, src_dir: Path, target_file: str) -> None:
+                read_calls: list[str] = []
+                real_open = oiio.ImageInput.open
+
+                def _spy_open(path_str: str, *args: object, **kwargs: object) -> object:
+                    inp = real_open(path_str, *args, **kwargs)
+                    if inp is None:
+                        return None
+                    real_read = inp.read_image
+
+                    def _spy_read(*r_args: object, **r_kwargs: object) -> object:
+                        read_calls.append(Path(path_str).name)
+                        return real_read(*r_args, **r_kwargs)
+
+                    class _Proxy:
+                        def __getattr__(self, name: str) -> object:
+                            if name == "read_image":
+                                return _spy_read
+                            return getattr(inp, name)
+
+                    return _Proxy()
+
+                with mock.patch("hoy_water_caustics.exr_io.oiio.ImageInput.open", side_effect=_spy_open):
+                    with self.assertRaises(OutputDirectoryUnsafeError, msg=case_name):
+                        relight_sequence_from_dir(src_dir, tdir / f"out_{case_name}")
+                self.assertNotIn(target_file, read_calls, f"{case_name} read pixels of {target_file} before rejecting header")
+
+            cases: list[tuple[str, str, np.ndarray, tuple[str, ...], dict[str, object]]] = [
+                (
+                    "missing_kind",
+                    "height_0001.exr",
+                    h_orig,
+                    ("Y",),
+                    {"hoy:generator": "hoy-water-caustics", "hoy:generation_id": gen_id, "hoy:frame": 1},
+                ),
+                (
+                    "missing_frame",
+                    "height_0001.exr",
+                    h_orig,
+                    ("Y",),
+                    {"hoy:generator": "hoy-water-caustics", "hoy:generation_id": gen_id, "hoy:channel_kind": "height"},
+                ),
+                (
+                    "fractional_frame",
+                    "height_0001.exr",
+                    h_orig,
+                    ("Y",),
+                    {"hoy:generator": "hoy-water-caustics", "hoy:generation_id": gen_id, "hoy:channel_kind": "height", "hoy:frame": 1.5},
+                ),
+                (
+                    "float_int_frame",
+                    "height_0001.exr",
+                    h_orig,
+                    ("Y",),
+                    {"hoy:generator": "hoy-water-caustics", "hoy:generation_id": gen_id, "hoy:channel_kind": "height", "hoy:frame": 1.0},
+                ),
+                (
+                    "wrong_frame",
+                    "height_0001.exr",
+                    h_orig,
+                    ("Y",),
+                    {"hoy:generator": "hoy-water-caustics", "hoy:generation_id": gen_id, "hoy:channel_kind": "height", "hoy:frame": 2},
+                ),
+                (
+                    "wrong_height_channel_name",
+                    "height_0001.exr",
+                    h_orig,
+                    ("R",),
+                    {"hoy:generator": "hoy-water-caustics", "hoy:generation_id": gen_id, "hoy:channel_kind": "height", "hoy:frame": 1},
+                ),
+                (
+                    "wrong_foam_channel_names",
+                    "foam_0001.exr",
+                    f_orig,
+                    ("R", "G", "X"),
+                    {"hoy:generator": "hoy-water-caustics", "hoy:generation_id": gen_id, "hoy:channel_kind": "foam", "hoy:frame": 1},
+                ),
+            ]
+            for name, filename, arr, ch_names, attribs in cases:
+                bad_dir = tdir / f"bad_{name}"
+                shutil.copytree(src, bad_dir)
+                self._write_custom_exr(bad_dir / filename, arr, channelnames=ch_names, extra_attribs=attribs)
+                _assert_rejected_without_pixel_read(name, bad_dir, filename)
+
+    def test_bathymetry_snapshot_single_hash_decode_and_mismatch(self) -> None:
+        import OpenImageIO as oiio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            bathy_p = tdir / "bathy.exr"
+            bathy_alt = tdir / "bathy_alt.exr"
+            write_exr(bathy_p, np.full((16, 16), 1.2, dtype=np.float32))
+            write_exr(bathy_alt, np.full((16, 16), 0.7, dtype=np.float32))
+            orig_bytes = bathy_p.read_bytes()
+            import hashlib
+
+            orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+            cfg = SimulationConfig(
+                resolution=16,
+                num_frames=1,
+                warmup_frames=0,
+                rays_per_cell_axis=1,
+                dispersion=False,
+                initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+                rain=EmitterRainConfig(enabled=False),
+            )
+            tmp_dir = Path(tempfile.gettempdir())
+            before_snaps = set(tmp_dir.glob("hoy_bathy_*.exr"))
+
+            # Replace bathy_p mid-flight right when OIIO opens the private temp snapshot:
+            # recorded SHA and decoded pixels must both come from the original snapshot (1.2 m).
+            opened_paths: list[str] = []
+            real_open = oiio.ImageInput.open
+
+            def _swap_on_oiio_open(path_str: str, *args: object, **kwargs: object) -> object:
+                opened_paths.append(path_str)
+                if Path(path_str) != bathy_p and "hoy_bathy_" in Path(path_str).name:
+                    os.replace(bathy_alt, bathy_p)
+                return real_open(path_str, *args, **kwargs)
+
+            with mock.patch("hoy_water_caustics.exr_io.oiio.ImageInput.open", side_effect=_swap_on_oiio_open):
+                sess = BakeSession(cfg, tdir / "snap_bake", bathymetry_path=bathy_p)
+                m = sess.run_all()
+            self.assertEqual(m["files"]["bathymetry_sha256"], orig_sha)
+            self.assertAlmostEqual(m["files"]["bathymetry_min_depth_m"], 1.2, places=5)
+            self.assertAlmostEqual(m["files"]["bathymetry_max_depth_m"], 1.2, places=5)
+            self.assertTrue(any("hoy_bathy_" in Path(p).name for p in opened_paths))
+            self.assertFalse(any(Path(p) == bathy_p for p in opened_paths))
+            self.assertEqual(set(tmp_dir.glob("hoy_bathy_*.exr")) - before_snaps, set())
+
+            # Mismatched hash against swapped bathy_p is rejected and leaves no temp snapshot.
+            with self.assertRaises(ConfigValidationError):
+                RelightSession(tdir / "snap_bake", tdir / "mismatch_out", bathymetry_path=bathy_p)
+            self.assertEqual(set(tmp_dir.glob("hoy_bathy_*.exr")) - before_snaps, set())
+
+            # Restore original file and verify in-flight fstat change raises ExrIOError with cleanup.
+            bathy_p.write_bytes(orig_bytes)
+            real_fstat = os.fstat
+            fstat_calls = [0]
+
+            def _unstable_fstat(fd: int) -> os.stat_result:
+                res = real_fstat(fd)
+                fstat_calls[0] += 1
+                if fstat_calls[0] >= 2:
+                    return os.stat_result((
+                        res.st_mode, res.st_ino, res.st_dev, res.st_nlink, res.st_uid, res.st_gid,
+                        res.st_size, res.st_atime, res.st_mtime + 5.0, res.st_ctime,
+                    ))
+                return res
+
+            with mock.patch("hoy_water_caustics.exr_io.os.fstat", side_effect=_unstable_fstat):
+                with self.assertRaises(ExrIOError):
+                    BakeSession(cfg, tdir / "unstable_out", bathymetry_path=bathy_p)
+            self.assertEqual(set(tmp_dir.glob("hoy_bathy_*.exr")) - before_snaps, set())
+
+    def test_relight_manifest_validation_constant_count_and_tamper_detection(self) -> None:
+        from hoy_water_caustics._manifest import read_and_validate_manifest_file as real_read_manifest
+
+        cfg_1 = SimulationConfig(
+            resolution=16, num_frames=1, warmup_frames=0, rays_per_cell_axis=1, dispersion=False,
+            initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+            rain=EmitterRainConfig(enabled=False),
+        )
+        cfg_5 = replace(cfg_1, num_frames=5)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src_1 = tdir / "src_1"
+            src_5 = tdir / "src_5"
+            bake_sequence_to_dir(cfg_1, src_1)
+            bake_sequence_to_dir(cfg_5, src_5)
+
+            counts: dict[str, int] = {"one": 0, "five": 0}
+            for key, sdir in (("one", src_1), ("five", src_5)):
+                def _counter(p: Path, _k: str = key) -> dict[str, object]:
+                    counts[_k] += 1
+                    return real_read_manifest(p)
+
+                with mock.patch("hoy_water_caustics.exr_io.read_and_validate_manifest_file", side_effect=_counter):
+                    relight_sequence_from_dir(sdir, tdir / f"rel_{key}")
+            self.assertEqual(counts["one"], counts["five"])
+            self.assertEqual(counts["five"], 5)
+
+            # Tampering manifest.json between frame 1 and frame 2 triggers full revalidation and fails.
+            tampered_src = tdir / "src_tamper"
+            shutil.copytree(src_5, tampered_src)
+            sess = RelightSession(tampered_src, tdir / "tamper_rel")
+            tampered = False
+            with self.assertRaises(OutputDirectoryUnsafeError):
+                while sess.step_unit():
+                    if not tampered and sess.state == "READ" and sess._frame_offset == 1:
+                        mp = tampered_src / "manifest.json"
+                        data = json.loads(mp.read_text(encoding="utf-8"))
+                        data["generation_id"] = "0" * 32
+                        mp.write_text(json.dumps(data), encoding="utf-8")
+                        tampered = True
 
 
 if __name__ == "__main__":

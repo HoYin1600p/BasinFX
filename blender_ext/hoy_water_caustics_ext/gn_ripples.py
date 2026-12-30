@@ -66,6 +66,24 @@ def _is_managed_or_legacy_ripple_group(ng) -> bool:
     return False
 
 
+_MISSING = object()
+
+
+def _get_mod_input(mod, socket_identifier: str, default=None):
+    props = getattr(mod, "properties", None)
+    if props is None:
+        return default
+    inputs = getattr(props, "inputs", None)
+    if inputs is None:
+        return default
+    sock_prop = getattr(inputs, socket_identifier, None)
+    if sock_prop is None:
+        return default
+    if hasattr(sock_prop, "value"):
+        return sock_prop.value
+    return default
+
+
 def _set_mod_input(mod, socket_identifier: str, value) -> None:
     props = getattr(mod, "properties", None)
     if props is None:
@@ -559,41 +577,79 @@ def _compute_active_spray_area(
     cx: float,
     cy: float,
     active_radius_m: float,
+    exclude_mod=None,
 ) -> float:
-    """Compute world-space area of faces overlapping the active spray disk/box.
+    """Compute world-space area of evaluated pre-spray faces overlapping the active spray disk/box.
 
+    Temporarily hides only the spray modifier itself (exclude_mod / managed spray modifiers)
+    so upstream generating modifiers (e.g. Array, Mirror, Solidify) are accounted for accurately.
     Includes the full area of any overlapping face (including a single giant ocean quad)
     because GeometryNodeDistributePointsOnFaces distributes over entire selected faces.
     """
-    mesh = getattr(target_obj, "data", None)
-    if mesh is None or len(mesh.polygons) == 0:
-        return 0.0
-    mw = target_obj.matrix_world
-    world_verts = [mw @ v.co for v in mesh.vertices]
-    use_box = float(active_radius_m) > 0.0
-    r = float(active_radius_m)
-    min_x = float(cx) - r
-    max_x = float(cx) + r
-    min_y = float(cy) - r
-    max_y = float(cy) + r
+    hidden_mods: list[tuple[object, bool]] = []
+    eval_obj = None
+    used_to_mesh = False
+    try:
+        mods = getattr(target_obj, "modifiers", None)
+        if mods is not None:
+            for mod in mods:
+                is_target_spray = (exclude_mod is not None and mod == exclude_mod) or (
+                    getattr(mod, "type", "") == "NODES"
+                    and own_mod.is_managed_spray_group(getattr(mod, "node_group", None))
+                )
+                if is_target_spray and getattr(mod, "show_viewport", False):
+                    hidden_mods.append((mod, True))
+                    mod.show_viewport = False
 
-    total_area = 0.0
-    for p in mesh.polygons:
-        verts = p.vertices
-        n_v = len(verts)
-        if n_v < 3:
-            continue
-        if use_box:
-            xs = [world_verts[vi].x for vi in verts]
-            ys = [world_verts[vi].y for vi in verts]
-            if max(xs) < min_x or min(xs) > max_x or max(ys) < min_y or min(ys) > max_y:
+        if hasattr(bpy.context, "evaluated_depsgraph_get"):
+            if hidden_mods and getattr(bpy.context, "view_layer", None) is not None:
+                bpy.context.view_layer.update()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            eval_obj = target_obj.evaluated_get(depsgraph)
+            mesh = eval_obj.to_mesh()
+            used_to_mesh = True
+            mw = eval_obj.matrix_world
+        else:
+            mesh = getattr(target_obj, "data", None)
+            mw = target_obj.matrix_world
+
+        if mesh is None or len(mesh.polygons) == 0:
+            return 0.0
+        world_verts = [mw @ v.co for v in mesh.vertices]
+        use_box = float(active_radius_m) > 0.0
+        r = float(active_radius_m)
+        min_x = float(cx) - r
+        max_x = float(cx) + r
+        min_y = float(cy) - r
+        max_y = float(cy) + r
+
+        total_area = 0.0
+        for p in mesh.polygons:
+            verts = p.vertices
+            n_v = len(verts)
+            if n_v < 3:
                 continue
-        v0 = world_verts[verts[0]]
-        for i in range(1, n_v - 1):
-            e1 = world_verts[verts[i]] - v0
-            e2 = world_verts[verts[i + 1]] - v0
-            total_area += 0.5 * e1.cross(e2).length
-    return total_area
+            if use_box:
+                xs = [world_verts[vi].x for vi in verts]
+                ys = [world_verts[vi].y for vi in verts]
+                if max(xs) < min_x or min(xs) > max_x or max(ys) < min_y or min(ys) > max_y:
+                    continue
+            v0 = world_verts[verts[0]]
+            for i in range(1, n_v - 1):
+                e1 = world_verts[verts[i]] - v0
+                e2 = world_verts[verts[i + 1]] - v0
+                total_area += 0.5 * e1.cross(e2).length
+        return total_area
+    finally:
+        if used_to_mesh and eval_obj is not None:
+            try:
+                eval_obj.to_mesh_clear()
+            except Exception:  # noqa: BLE001
+                pass
+        for mod, prev_vis in hidden_mods:
+            mod.show_viewport = prev_vis
+        if hidden_mods and getattr(bpy.context, "view_layer", None) is not None:
+            bpy.context.view_layer.update()
 
 
 def _resolve_spray_fps(fps: float | None = None) -> float:
@@ -607,6 +663,60 @@ def _resolve_spray_fps(fps: float | None = None) -> float:
     return 24.0
 
 
+def _read_spray_modifier_density(mod, *, default: float = 2400.0) -> float:
+    """Read 'Spray Density' via mod.properties.inputs.<ident>.value; fail safely if unavailable."""
+    old_ng = getattr(mod, "node_group", None)
+    if old_ng is None:
+        return float(default)
+    for item in old_ng.interface.items_tree:
+        if getattr(item, "in_out", None) == "INPUT" and item.name == "Spray Density":
+            raw = _get_mod_input(mod, item.identifier, _MISSING)
+            if raw is _MISSING:
+                raise ValueError(
+                    f"Cannot read 'Spray Density' socket '{item.identifier}' from spray modifier "
+                    f"'{getattr(mod, 'name', '')}' (required for candidate budget validation)."
+                )
+            try:
+                val = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid 'Spray Density' value {raw!r} on spray modifier "
+                    f"'{getattr(mod, 'name', '')}'."
+                ) from exc
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"Non-finite 'Spray Density' value {raw!r} on spray modifier "
+                    f"'{getattr(mod, 'name', '')}'."
+                )
+            return val
+    raise ValueError(
+        f"Spray modifier '{getattr(mod, 'name', '')}' node group '{getattr(old_ng, 'name', '')}' "
+        "is missing required 'Spray Density' input socket."
+    )
+
+
+def _capture_spray_user_inputs(mod) -> dict[str, object]:
+    """Snapshot user-tunable spray socket values by name before node_group migration."""
+    old_ng = getattr(mod, "node_group", None)
+    if old_ng is None:
+        return {}
+    preserved: dict[str, object] = {}
+    keep_names = (
+        "Spray Density",
+        "Splash Threshold",
+        "Launch Speed",
+        "Gravity",
+        "Droplet Radius",
+        "Lifetime",
+    )
+    for item in old_ng.interface.items_tree:
+        if getattr(item, "in_out", None) == "INPUT" and item.name in keep_names:
+            val = _get_mod_input(mod, item.identifier, _MISSING)
+            if val is not _MISSING:
+                preserved[item.name] = val
+    return preserved
+
+
 def _validate_spray_candidate_budget(
     target_obj,
     *,
@@ -616,10 +726,11 @@ def _validate_spray_candidate_budget(
     spray_density: float,
     fps: float | None = None,
     max_candidates: int = MAX_SPRAY_CANDIDATES,
+    exclude_mod=None,
 ) -> float:
     eff_fps = _resolve_spray_fps(fps)
     active_area = _compute_active_spray_area(
-        target_obj, cx=cx, cy=cy, active_radius_m=active_radius_m
+        target_obj, cx=cx, cy=cy, active_radius_m=active_radius_m, exclude_mod=exclude_mod
     )
     est = active_area * max(0.0, float(spray_density)) / eff_fps
     if est > float(max_candidates):
@@ -631,6 +742,36 @@ def _validate_spray_candidate_budget(
             "the active emitter patch so giant faces do not trigger massive allocations."
         )
     return est
+
+
+def validate_spray_refresh_budget(
+    target_obj,
+    mod,
+    *,
+    cx: float,
+    cy: float,
+    offshore_fade_end_m: float = 0.0,
+    active_radius_m: float | None = None,
+    fps: float | None = None,
+    max_candidates: int = MAX_SPRAY_CANDIDATES,
+) -> float:
+    """Read-only preflight validating candidate budget for refreshing an existing spray modifier."""
+    eff_radius = (
+        max(0.0, float(active_radius_m))
+        if active_radius_m is not None
+        else max(0.0, float(offshore_fade_end_m))
+    )
+    cur_density = _read_spray_modifier_density(mod)
+    return _validate_spray_candidate_budget(
+        target_obj,
+        cx=cx,
+        cy=cy,
+        active_radius_m=eff_radius,
+        spray_density=cur_density,
+        fps=fps,
+        max_candidates=max_candidates,
+        exclude_mod=mod,
+    )
 
 
 def _is_valid_managed_spray_group(ng, mode: str, *, tile_world_xy: bool = False) -> bool:
@@ -1343,17 +1484,8 @@ def refresh_gn_spray_rig_inputs(
         if active_radius_m is not None
         else max(0.0, float(offshore_fade_end_m))
     )
-    # Read existing Spray Density if available for pre-distribution budget check.
-    cur_density = 2400.0
-    old_ng = getattr(mod, "node_group", None)
-    if old_ng is not None and hasattr(mod, "properties"):
-        for item in old_ng.interface.items_tree:
-            if getattr(item, "in_out", None) == "INPUT" and item.name == "Spray Density":
-                try:
-                    cur_density = float(mod.properties[item.identifier])
-                except Exception:  # noqa: BLE001
-                    pass
-                break
+    # Read existing Spray Density via mod.properties.inputs.<ident>.value (fails safely if unavailable).
+    cur_density = _read_spray_modifier_density(mod)
     _validate_spray_candidate_budget(
         target_obj,
         cx=cx,
@@ -1362,7 +1494,9 @@ def refresh_gn_spray_rig_inputs(
         spray_density=cur_density,
         fps=fps,
         max_candidates=max_candidates,
+        exclude_mod=mod,
     )
+    preserved_user_inputs = _capture_spray_user_inputs(mod)
     ng = _build_spray_node_group(mode, tile_world_xy=tile_world_xy)
     mod.node_group = ng
     id_map = {
@@ -1370,7 +1504,8 @@ def refresh_gn_spray_rig_inputs(
         for item in ng.interface.items_tree
         if getattr(item, "in_out", None) == "INPUT"
     }
-    updates = {
+    updates = dict(preserved_user_inputs)
+    updates.update({
         "Foam Image": foam_img,
         "Domain Center X": float(cx),
         "Domain Center Y": float(cy),
@@ -1379,7 +1514,7 @@ def refresh_gn_spray_rig_inputs(
         "Start Frame": int(start_frame),
         "Num Frames": int(num_frames),
         "Loop Sequence": bool(is_loop),
-    }
+    })
     for key, val in updates.items():
         ident = id_map.get(key)
         if ident is not None:

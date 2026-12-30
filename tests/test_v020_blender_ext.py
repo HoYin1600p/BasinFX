@@ -513,6 +513,96 @@ with warnings.catch_warnings(record=True) as caught:
     assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
     results["bathymetry_shift_zero_ok"] = True
 
+    # 13. Bake-center mismatch warning parity on apply_water_caustic_rig and build_gn_spray_rig
+    centered_manifest_path = out_root / "centered_seq" / "manifest.json"
+    centered_manifest = json.loads(centered_manifest_path.read_text(encoding="utf-8"))
+    centered_gen_id = str(centered_manifest["generation_id"])
+    props.water_object = water
+    props.floor_object = floor
+    props.output_dir = str(out_root / "centered_seq")
+    props.last_manifest_path = str(centered_manifest_path)
+    props.last_generation_id = centered_gen_id
+    props.use_custom_center_xy = True
+    props.projection_mode = "SHADER_PROJECTION"
+    props.splice_into_existing_material = False
+    props.water_shader_style = "GLASS"
+    props.auto_fix_open_water_normals = False
+    # Section 12 baked bathy_seq onto `water`; restore centered_seq bake provenance.
+    water["hoy_water_bake_gen_id"] = centered_gen_id
+    water["hoy_water_bake_center_xy"] = [1.25, -0.75]
+
+    props.domain_center_xy = (2.5, -1.75)
+    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+
+    props.domain_center_xy = (3.5, -2.25)
+    assert bpy.ops.hoy_water.build_gn_spray_rig() == {"FINISHED"}
+
+    # Stale bake generation must NOT emit a mismatch warning.
+    water["hoy_water_bake_gen_id"] = "00000000000000000000000000000000"
+    props.domain_center_xy = (4.5, -3.25)
+    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    assert bpy.ops.hoy_water.build_gn_spray_rig() == {"FINISHED"}
+    water["hoy_water_bake_gen_id"] = centered_gen_id
+
+    assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
+    props.use_custom_center_xy = False
+    props.domain_center_xy = (0.0, 0.0)
+    results["bake_center_mismatch_gen_id"] = centered_gen_id
+    results["bake_center_mismatch_parity_ok"] = True
+
+    # 14. Over-budget spray apply returns CANCELLED without mutating prior bindings.
+    ob_water = _make_plane("OverBudgetWater", size=4.0, loc=(0.0, 0.0, 0.0), subdiv=1)
+    ob_floor = _make_plane("OverBudgetFloor", size=6.0, loc=(0.0, 0.0, -1.4), subdiv=1)
+    ob_orig_water_mat = _make_principled_mat("OBOrigWater", (0.1, 0.3, 0.5, 1.0), 0.1)
+    ob_orig_floor_mat = _make_principled_mat("OBOrigFloor", (0.6, 0.5, 0.4, 1.0), 0.6)
+    ob_water.data.materials.append(ob_orig_water_mat)
+    ob_floor.data.materials.append(ob_orig_floor_mat)
+
+    props.water_object = ob_water
+    props.floor_object = ob_floor
+    props.projection_mode = "GOBO_PLUS_ABSORPTION"
+    props.splice_into_existing_material = False
+    props.splice_into_existing_water = False
+    props.water_shader_style = "GLASS"
+    props.offshore_fade_end_m = 0.0
+    props.tile_world_xy = False
+    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    assert bpy.ops.hoy_water.build_gn_spray_rig() == {"FINISHED"}
+
+    prev_rig_id = str(ob_water["hoy_water_rig_id"])
+    prev_water_mat = ob_water.active_material
+    prev_floor_mat = ob_floor.active_material
+    prev_gobo = ob_water.get("hoy_water_gobo_obj")
+    prev_water_slots = [s.material for s in ob_water.material_slots]
+    prev_floor_slots = [s.material for s in ob_floor.material_slots]
+    prev_mats = set(bpy.data.materials)
+    prev_had_floor_splice = _has_splice_node(ob_orig_floor_mat, prev_rig_id)
+
+    # Trigger candidate budget failure on existing spray modifier (400m x 400m patch)
+    # while changing mode/splice/style so any premature mutation would be caught.
+    ob_water.scale = (100.0, 100.0, 1.0)
+    props.projection_mode = "SHADER_PROJECTION"
+    props.splice_into_existing_material = True
+    props.water_shader_style = "REFRACTION"
+    _expect_op_error(bpy.ops.hoy_water.apply_water_caustic_rig, "GN spray candidate budget exceeded")
+
+    assert str(ob_water.get("hoy_water_rig_id", "")) == prev_rig_id
+    assert ob_water.active_material is prev_water_mat
+    assert ob_floor.active_material is prev_floor_mat
+    assert ob_water.get("hoy_water_gobo_obj") is prev_gobo
+    assert [s.material for s in ob_water.material_slots] == prev_water_slots
+    assert [s.material for s in ob_floor.material_slots] == prev_floor_slots
+    assert _has_splice_node(ob_orig_floor_mat, prev_rig_id) == prev_had_floor_splice
+    assert set(bpy.data.materials) == prev_mats
+
+    ob_water.scale = (1.0, 1.0, 1.0)
+    assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
+    props.water_object = water
+    props.floor_object = floor
+    props.splice_into_existing_material = False
+    props.water_shader_style = "GLASS"
+    results["over_budget_apply_no_mutation_ok"] = True
+
     use_nodes_warns = [str(w.message) for w in caught if "use_nodes" in str(w.message)]
     assert not use_nodes_warns, f"Caught use_nodes deprecation warnings: {use_nodes_warns}"
     results["zero_use_nodes_warnings"] = True
@@ -649,7 +739,7 @@ class TestV020BlenderExtension(unittest.TestCase):
 
             script_path = tmp_path / "inner_v020.py"
             script_path.write_text(_INNER_V020_SCRIPT, encoding="utf-8")
-            _run_blender(
+            proc = _run_blender(
                 self.blender_exe,
                 ["--python", str(script_path), "--", str(work_dir)],
                 cwd=work_dir,
@@ -659,9 +749,23 @@ class TestV020BlenderExtension(unittest.TestCase):
             results_path = work_dir / "results.json"
             self.assertTrue(results_path.is_file(), "results.json missing")
             results = json.loads(results_path.read_text(encoding="utf-8"))
+            gen_id = results.pop("bake_center_mismatch_gen_id", "")
+            self.assertTrue(gen_id, "Expected bake_center_mismatch_gen_id in results")
+            combined_out = proc.stdout + "\n" + proc.stderr
+            self.assertIn(
+                f"Rig domain center (2.500, -1.750) differs from bake center "
+                f"(1.250, -0.750) for generation {gen_id[:8]}.",
+                combined_out,
+            )
+            self.assertIn(
+                f"Spray domain center (3.500, -2.250) differs from bake center "
+                f"(1.250, -0.750) for generation {gen_id[:8]}.",
+                combined_out,
+            )
+            self.assertNotIn("(4.500, -3.250)", combined_out)
             for key, val in results.items():
                 self.assertTrue(val, f"Expected {key} to be True")
-            self.assertGreaterEqual(len(results), 10)
+            self.assertGreaterEqual(len(results), 12)
 
 
 if __name__ == "__main__":
