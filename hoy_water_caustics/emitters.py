@@ -256,6 +256,19 @@ class EmitterSchedule:
         if global_offset != 0.0:
             v_out += global_offset
 
+    def _add_zero_mean_patch(
+        self,
+        a_out: np.ndarray,
+        row_idx: np.ndarray,
+        col_idx: np.ndarray,
+        patch: np.ndarray,
+        scale: float,
+    ) -> None:
+        mean_val = float(np.sum(patch)) / float(a_out.shape[0] * a_out.shape[1])
+        a_out[np.ix_(row_idx, col_idx)] += scale * patch
+        if mean_val != 0.0:
+            a_out -= scale * mean_val
+
     def _eval_jet_inplace(
         self,
         t_mid: float,
@@ -277,10 +290,7 @@ class EmitterSchedule:
             return
         bell = np.zeros_like(rad, dtype=np.float64)
         bell[mask] = 0.5 * (1.0 + np.cos((math.pi / r_m) * rad[mask]))
-        b_mean = float(np.sum(bell)) / float(a_out.shape[0] * a_out.shape[1])
-        a_out[np.ix_(row_idx, col_idx)] += drive * bell
-        if b_mean != 0.0:
-            a_out -= drive * b_mean
+        self._add_zero_mean_patch(a_out, row_idx, col_idx, bell, drive)
 
     def _eval_wake_inplace(
         self,
@@ -344,10 +354,7 @@ class EmitterSchedule:
         proj = (dx_1d[None, :] * ux + dy_1d[:, None] * uy) / r_m
         dipole = np.zeros_like(rad, dtype=np.float64)
         dipole[mask] = proj[mask] * 0.5 * (1.0 + np.cos((math.pi / r_m) * rad[mask]))
-        d_mean = float(np.sum(dipole)) / float(a_out.shape[0] * a_out.shape[1])
-        a_out[np.ix_(row_idx, col_idx)] += scale * dipole
-        if d_mean != 0.0:
-            a_out -= scale * d_mean
+        self._add_zero_mean_patch(a_out, row_idx, col_idx, dipole, scale)
 
     def eval_continuous_accel_inplace(
         self,
