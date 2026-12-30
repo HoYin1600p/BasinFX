@@ -12,8 +12,8 @@ import math
 from pathlib import Path
 
 import bpy
-from mathutils import Vector
 import numpy as np
+from mathutils import Vector
 
 
 def _parse_args() -> argparse.Namespace:
@@ -447,6 +447,11 @@ def _encode_vse_mp4(png_dir: Path, out_mp4: Path, num_frames: int, *, size: int,
         bpy.data.scenes.remove(vse_scene)
 
 
+def _require_finished(result: set[str], label: str) -> None:
+    if result != {"FINISHED"}:
+        raise RuntimeError(f"{label} did not finish")
+
+
 def main() -> int:
     global _CYCLES_REPORT_COUNT
     _CYCLES_REPORT_COUNT = 0
@@ -554,8 +559,7 @@ def main() -> int:
 
     if bpy.ops.hoy_water.bake_sequence() != {"FINISHED"}:
         raise RuntimeError("bake_sequence did not finish")
-    if bpy.ops.hoy_water.apply_water_caustic_rig() != {"FINISHED"}:
-        raise RuntimeError("apply_water_caustic_rig did not finish")
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
 
     # 3a. Flat-water irradiance parity.
     cal_water.hide_render = True
@@ -576,7 +580,7 @@ def main() -> int:
     mtf_arr[..., 3] = 1.0
     mtf_img = _save_and_load_linear_exr("Stage3MTFGobo", mtf_arr, out_dir / "mtf_gobo_pattern.exr")
     props.caustic_strength = 1.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     gobo_obj = _find_managed_gobo(cal_water)
     orig_gobo_images = [
         (n, n.image, n.extension) for n in gobo_obj.data.node_tree.nodes if n.type == "TEX_IMAGE"
@@ -610,19 +614,19 @@ def main() -> int:
     cal_water.hide_render = True
     props.caustic_strength = 0.0
     props.absorption_density = 0.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     _render_raw_exr(scene, out_dir / "paired_sun_mask_ref.exr", seed=101)
 
     bg.inputs["Strength"].default_value = 0.15
     cal_water.hide_render = False
     props.caustic_strength = 1.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     _render_raw_exr(scene, out_dir / "paired_caustic_on.exr", seed=101)
     _render_raw_exr(scene, out_dir / "paired_seed202.exr", seed=202)
     _render_raw_exr(scene, out_dir / "paired_seed303.exr", seed=303)
 
     props.caustic_strength = 0.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     _render_raw_exr(scene, out_dir / "paired_caustic_off.exr", seed=101)
     bpy.data.objects.remove(blocker, do_unlink=True)
 
@@ -635,10 +639,9 @@ def main() -> int:
     props.projection_mode = "SHADER_PROJECTION"
     props.absorption_density = 0.0
     props.caustic_strength = 0.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     _render_raw_exr(scene, out_dir / "shader_proj_parity_rig.exr", seed=101)
-    if bpy.ops.hoy_water.detach_water_caustic_rig() != {"FINISHED"}:
-        raise RuntimeError("detach_water_caustic_rig did not finish")
+    _require_finished(bpy.ops.hoy_water.detach_water_caustic_rig(), "detach_water_caustic_rig")
     _render_raw_exr(scene, out_dir / "shader_proj_parity_sun.exr", seed=101)
 
     # 3e-2. Projected asymmetric L-marker (vertical sun so projection centers on [-2,+2]^2).
@@ -647,7 +650,7 @@ def main() -> int:
     props.projection_mode = "SHADER_PROJECTION"
     props.absorption_density = 0.0
     props.caustic_strength = 1.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     floor_mat_sp = cal_floor.material_slots[0].material
     sp_tex_nodes = [n for n in floor_mat_sp.node_tree.nodes if n.type == "TEX_IMAGE"]
     if not sp_tex_nodes:
@@ -665,7 +668,7 @@ def main() -> int:
     floor_mat_sp.node_tree.update_tag()
     floor_mat_sp.update_tag()
     sun_o.rotation_euler = saved_sun_rot
-    assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.detach_water_caustic_rig(), "detach_water_caustic_rig")
 
     # 3e-2b. Oblique-sun shallow-plane depth-shift check (z=-0.7 m under 45 deg sun).
     shallow_floor = _make_quad("ShallowShiftFloor", 2.0, -0.7, scene)
@@ -676,7 +679,7 @@ def main() -> int:
     props.projection_mode = "SHADER_PROJECTION"
     props.absorption_density = 0.0
     props.caustic_strength = 1.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     sh_mat = shallow_floor.material_slots[0].material if shallow_floor.material_slots else None
     if sh_mat is None or sh_mat.node_tree is None:
         raise RuntimeError("Missing SHADER_PROJECTION floor material node_tree for oblique shallow check")
@@ -701,7 +704,7 @@ def main() -> int:
     # Top-down EXR: +X right, +row down (-Y), and shader samples (p_rel + shift), so image shifts by -shift_x, +shift_y.
     meta["oblique_expected_shift_px"] = [-shift_x_m * px_per_m, shift_y_m * px_per_m]
     _render_raw_exr(scene, out_dir / "shader_proj_oblique_shallow.exr", seed=101)
-    assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.detach_water_caustic_rig(), "detach_water_caustic_rig")
     bpy.data.objects.remove(shallow_floor, do_unlink=True)
     sun_o.rotation_euler = saved_sun_rot
     cal_floor.hide_render = False
@@ -718,7 +721,7 @@ def main() -> int:
     bg.inputs["Strength"].default_value = 0.2
     cal_water.hide_render = True
     cal_floor.hide_render = True
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     remaining_gobos = [
         o for o in bpy.data.objects if o.type == "LIGHT" and o.get("hoy_water_owner_obj") == cal_water
     ]
@@ -727,9 +730,9 @@ def main() -> int:
     _render_raw_exr(scene, out_dir / "shader_proj_beach.exr", seed=101)
 
     props.absorption_density = 0.0
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     _render_raw_exr(scene, out_dir / "shader_proj_dry_ref.exr", seed=101)
-    assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.detach_water_caustic_rig(), "detach_water_caustic_rig")
     bpy.data.objects.remove(stepped_beach, do_unlink=True)
     scene.frame_set(1)
 
@@ -766,7 +769,7 @@ def main() -> int:
     props.gobo_auto_sharpness = True
     props.gobo_spread_deg = 0.25
     props.apply_h3_cycles_preset = True
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    _require_finished(bpy.ops.hoy_water.apply_water_caustic_rig(), "apply_water_caustic_rig")
     pool_gobo = _find_managed_gobo(water)
     meta["gobo_spread_deg_actual"] = math.degrees(float(pool_gobo.data.spread))
 

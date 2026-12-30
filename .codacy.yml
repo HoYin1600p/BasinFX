@@ -1,0 +1,12 @@
+---
+engines:
+  lizard:
+    exclude_paths:
+      - "tests/**"
+  duplication:
+    exclude_paths:
+      - "tests/**"
+  prospector:
+    exclude_paths:
+      - "blender_ext/hoy_water_caustics_ext/__init__.py"
+      - "blender_ext/hoy_water_caustics_ext/operators.py"

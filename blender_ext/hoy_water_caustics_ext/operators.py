@@ -1,364 +1,44 @@
 """Operators for baking water caustics sequences and managing scene rigs."""
 
-import logging
-import math
+import json
 import shutil
 import tempfile
 import time
 import uuid
 from pathlib import Path
+from typing import ClassVar
 
 import bpy
 
-from . import _core_bridge
+from . import _core_bridge, gn_ripples, shader_nodes
 from . import _rig_ownership as own_mod
-from . import gn_ripples
-from . import shader_nodes
-
-_log = logging.getLogger(__name__)
-
-# Active modal bake sessions keyed by unique token string.
-_ACTIVE_SESSIONS: dict[str, dict] = {}
-_MIN_STEP_INTERVAL_S = 0.005
-
-
-def _parse_seed_str(seed_str: str) -> int:
-    text = str(seed_str).strip()
-    if not text or not text.isascii() or not text.isdigit():
-        raise ValueError("Seed must be a base-10 non-negative integer.")
-    val = int(text, 10)
-    if val < 0 or val > (1 << 63) - 1:
-        raise ValueError("Seed must be in [0, 2^63 - 1].")
-    return val
-
-
-def _apply_scene_fps(scene, fps_val: float) -> None:
-    fps = max(0.01, float(fps_val))
-    fps_int = int(math.ceil(fps))
-    scene.render.fps = fps_int
-    scene.render.fps_base = float(fps_int) / fps
-
-
-def _resolve_blend_path(raw_path: str, *, label: str) -> Path:
-    text = str(raw_path).strip()
-    if text.startswith("//") and not bpy.data.is_saved:
-        raise ValueError(
-            f"{label} uses a blend-relative path ('//'), but the .blend file is unsaved."
-        )
-    return Path(bpy.path.abspath(text))
-
-
-def _resolve_custom_center_xy(props) -> tuple[float, float] | None:
-    if not bool(props.use_custom_center_xy):
-        return None
-    vec = props.domain_center_xy
-    cx = float(vec[0])
-    cy = float(vec[1])
-    if not (math.isfinite(cx) and math.isfinite(cy)):
-        raise ValueError(f"domain_center_xy must contain finite floats (got {vec!r}).")
-    return (cx, cy)
-
-
-def _warn_if_bake_center_mismatch(
-    operator,
-    props,
-    manifest: dict,
-    cx: float,
-    cy: float,
-    *,
-    water_obj=None,
-    label: str = "Domain",
-) -> bool:
-    obj = water_obj if water_obj is not None else getattr(props, "water_object", None)
-    if obj is None:
-        return False
-    bake_gen = obj.get("hoy_water_bake_gen_id")
-    bake_cxy = obj.get("hoy_water_bake_center_xy")
-    manifest_gen = str(manifest.get("generation_id", ""))
-    if (
-        not manifest_gen
-        or bake_gen != manifest_gen
-        or bake_cxy is None
-        or len(bake_cxy) != 2
-    ):
-        return False
-    try:
-        bx, by = float(bake_cxy[0]), float(bake_cxy[1])
-        cx_f, cy_f = float(cx), float(cy)
-    except (TypeError, ValueError):
-        return False
-    if not (math.isfinite(bx) and math.isfinite(by) and math.isfinite(cx_f) and math.isfinite(cy_f)):
-        return False
-    if math.hypot(cx_f - bx, cy_f - by) > 1e-3:
-        operator.report(
-            {"WARNING"},
-            f"{label} center ({cx_f:.3f}, {cy_f:.3f}) differs from bake center "
-            f"({bx:.3f}, {by:.3f}) for generation {manifest_gen[:8]}.",
-        )
-        return True
-    return False
-
-
-def _resolve_caustics_max_peak(props, cfg_mod) -> float | None:
-    raw = float(props.caustics_max_peak)
-    if not math.isfinite(raw):
-        raise cfg_mod.ConfigValidationError(f"caustics_max_peak must be finite (got {raw!r}).")
-    if raw == 0.0:
-        return None
-    min_peak = float(getattr(cfg_mod, "CAUSTICS_MAX_PEAK_MIN", 1.5))
-    if raw < min_peak:
-        raise cfg_mod.ConfigValidationError(
-            f"caustics_max_peak must be 0.0 (disabled) or >= {min_peak} (got {raw})."
-        )
-    return raw
-
-
-def _build_simulation_config(props):
-    cfg_mod = _core_bridge.load_config_module()
-    exr_mod = _core_bridge.load_exr_io_module()
-
-    seed = _parse_seed_str(props.seed_str)
-    max_k = None if int(props.spectrum_max_k) == 0 else int(props.spectrum_max_k)
-
-    raw_waypoints = exr_mod.loads_strict_json(props.wake_waypoints_json)
-    if not isinstance(raw_waypoints, list):
-        raise cfg_mod.ConfigValidationError("wake_waypoints_json must be a JSON array.")
-    waypoints = []
-    for item in raw_waypoints:
-        if not isinstance(item, list) or len(item) != 3:
-            raise cfg_mod.ConfigValidationError(
-                "Each wake waypoint must be [time_norm, x_m, y_m]."
-            )
-        for comp in item:
-            if isinstance(comp, bool) or not isinstance(comp, (int, float)):
-                raise cfg_mod.ConfigValidationError(
-                    "Wake waypoint coordinates must be JSON numbers (not bool or string)."
-                )
-        waypoints.append(
-            cfg_mod.EmitterWakeWaypoint(
-                time_norm=float(item[0]),
-                x_m=float(item[1]),
-                y_m=float(item[2]),
-            )
-        )
-
-    if props.sun_object is not None and props.sun_object.type == "LIGHT" and props.sun_object.data.type == "SUN":
-        d = shader_nodes._sun_dir_from_object(props.sun_object)
-        sun_dir = (float(d.x), float(d.y), float(d.z))
-    else:
-        sv = props.sun_dir
-        sun_dir = (float(sv[0]), float(sv[1]), float(sv[2]))
-
-    return cfg_mod.SimulationConfig(
-        resolution=int(props.resolution),
-        num_frames=int(props.num_frames),
-        start_frame=int(props.start_frame),
-        fps=float(props.fps),
-        mode=str(props.mode),
-        domain_size_m=float(props.domain_size_m),
-        depth_m=float(props.depth_m),
-        wave_speed_m_s=float(props.wave_speed_m_s),
-        damping_per_s=float(props.damping_per_s),
-        substeps=int(props.substeps),
-        auto_substep=bool(props.auto_substep),
-        loop=bool(props.loop),
-        warmup_frames=int(props.warmup_frames),
-        seed=seed,
-        ior=float(props.ior),
-        rays_per_cell_axis=int(props.rays_per_cell_axis),
-        dispersion=bool(props.dispersion),
-        dispersion_delta=float(props.dispersion_delta),
-        sun_dir=sun_dir,
-        blur_px=float(props.blur_px),
-        bit_depth=str(props.bit_depth),
-        compression=str(props.compression),
-        caustics_max_peak=_resolve_caustics_max_peak(props, cfg_mod),
-        grazing_blur_scale=bool(props.grazing_blur_scale),
-        max_ram_bytes=int(props.max_ram_mb) * 1024 * 1024,
-        initial_spectrum=cfg_mod.InitialSpectrumConfig(
-            enabled=bool(props.spectrum_enabled),
-            num_modes=int(props.spectrum_num_modes),
-            max_wavenumber=max_k,
-            amplitude_m=float(props.spectrum_amp_m),
-        ),
-        rain=cfg_mod.EmitterRainConfig(
-            enabled=bool(props.rain_enabled),
-            rate_hz=float(props.rain_rate_hz),
-            radius_m=float(props.rain_radius_m),
-            amplitude_m=float(props.rain_amp_m),
-        ),
-        jet=cfg_mod.EmitterJetConfig(
-            enabled=bool(props.jet_enabled),
-            x_m=float(props.jet_x_m),
-            y_m=float(props.jet_y_m),
-            radius_m=float(props.jet_radius_m),
-            amplitude_m=float(props.jet_amp_m),
-            freq_hz=float(props.jet_freq_hz),
-            phase_rad=float(props.jet_phase_rad),
-        ),
-        wake=cfg_mod.EmitterWakeConfig(
-            enabled=bool(props.wake_enabled),
-            radius_m=float(props.wake_radius_m),
-            amplitude_m=float(props.wake_amp_m),
-            waypoints=tuple(waypoints),
-        ),
-        foam=cfg_mod.FoamConfig(
-            enabled=bool(props.foam_enabled),
-            steepness_threshold=float(props.foam_steepness_threshold),
-            curvature_threshold=float(props.foam_curvature_threshold),
-            decay_per_s=float(props.foam_decay_per_s),
-            shore_depth_m=float(props.foam_shore_depth_m),
-            splash_threshold=float(props.foam_splash_threshold),
-            advect_strength=float(props.foam_advect_strength),
-        ),
-    )
-
-
-def _finalize_bake_result(
-    scene,
-    out_dir: Path,
-    manifest: dict,
-    *,
-    baked_water_obj=None,
-    baked_center_xy: tuple[float, float] | None = None,
-) -> None:
-    props = scene.hoy_water_caustics
-    props.last_manifest_path = str((out_dir / "manifest.json").resolve())
-    gen_id = str(manifest.get("generation_id", ""))
-    props.last_generation_id = gen_id
-    if baked_water_obj is not None and baked_center_xy is not None:
-        baked_water_obj["hoy_water_bake_gen_id"] = gen_id
-        baked_water_obj["hoy_water_bake_center_xy"] = [
-            float(baked_center_xy[0]),
-            float(baked_center_xy[1]),
-        ]
-    fps_val = float(manifest.get("config", {}).get("fps", props.fps))
-    _apply_scene_fps(scene, fps_val)
-    shader_nodes.reload_managed_sequence_images()
-
-
-def _make_app_timer_callback(token: str):
-    def _timer_cb():
-        entry = _ACTIVE_SESSIONS.get(token)
-        if entry is None:
-            return None
-        if entry.get("busy"):
-            return 0.01
-        entry["busy"] = True
-        try:
-            session = entry["session"]
-            if entry.get("cancel_requested"):
-                session.request_cancel()
-            active = session.step_unit()
-            entry["last_step_t"] = time.monotonic()
-            if not active:
-                entry["done"] = True
-                entry["timer_fn"] = None
-                return None
-            return 0.005
-        except BaseException as exc:  # noqa: BLE001
-            entry["error"] = exc
-            entry["done"] = True
-            entry["timer_fn"] = None
-            return None
-        finally:
-            entry["busy"] = False
-
-    return _timer_cb
-
-
-def _close_session_entry(token: str, *, cancel: bool = False) -> None:
-    entry = _ACTIVE_SESSIONS.pop(token, None)
-    if entry is None:
-        return
-    timer_fn = entry.get("timer_fn")
-    if timer_fn is not None:
-        try:
-            if bpy.app.timers.is_registered(timer_fn):
-                bpy.app.timers.unregister(timer_fn)
-        except Exception as exc:  # noqa: BLE001
-            _log.debug("Timer unregister failed during session cleanup: %s", exc)
-        entry["timer_fn"] = None
-    wm = entry.get("wm")
-    event_timer = entry.get("event_timer")
-    if wm is not None and event_timer is not None:
-        try:
-            wm.event_timer_remove(event_timer)
-        except Exception:  # noqa: BLE001
-            pass
-        entry["event_timer"] = None
-    if entry.get("progress_started") and wm is not None:
-        try:
-            wm.progress_end()
-        except Exception:  # noqa: BLE001
-            pass
-        entry["progress_started"] = False
-    session = entry.get("session")
-    if session is not None:
-        try:
-            if cancel:
-                session.request_cancel()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            session.close()
-        except Exception:  # noqa: BLE001
-            pass
-    temp_surf_dir = entry.get("temp_surf_dir")
-    if temp_surf_dir is not None:
-        try:
-            shutil.rmtree(temp_surf_dir, ignore_errors=True)
-        except Exception:  # noqa: BLE001
-            pass
-        entry["temp_surf_dir"] = None
-
-
-def cleanup_active_sessions() -> None:
-    """Cancel and close all active bake sessions and timers (called on unregister)."""
-    for token in list(_ACTIVE_SESSIONS.keys()):
-        _close_session_entry(token, cancel=True)
-
-
-def _load_manifest_for_rig(props) -> tuple[dict, Path]:
-    cfg_mod = _core_bridge.load_config_module()
-    manifest_mod = _core_bridge.load_core_submodule("_manifest")
-    raw_manifest = str(props.last_manifest_path).strip()
-    if raw_manifest:
-        m_path = _resolve_blend_path(raw_manifest, label="Manifest path")
-    else:
-        out_dir = _resolve_blend_path(props.output_dir, label="Output directory")
-        m_path = out_dir / "manifest.json"
-    if not m_path.is_file():
-        raise FileNotFoundError(f"Manifest not found: {m_path}")
-
-    data = manifest_mod.read_and_validate_manifest_file(m_path)
-    cfg_mod.config_from_dict(data["config"])
-    return data, m_path.parent
-
-
-def _load_secondary_manifest_for_rig(props) -> tuple[dict, Path, Path] | tuple[None, None, None]:
-    raw_sec = str(props.secondary_output_dir).strip()
-    if not raw_sec:
-        return None, None, None
-    sec_dir = _resolve_blend_path(raw_sec, label="Secondary Output Dir")
-    sec_manifest_path = sec_dir / "manifest.json"
-    if not sec_manifest_path.is_file():
-        raise FileNotFoundError(f"Secondary manifest not found: {sec_manifest_path}")
-    cfg_mod = _core_bridge.load_config_module()
-    manifest_mod = _core_bridge.load_core_submodule("_manifest")
-    sec_data = manifest_mod.read_and_validate_manifest_file(sec_manifest_path)
-    cfg_mod.config_from_dict(sec_data["config"])
-    sec_files = sec_data["files"]
-    sec_sf = int(sec_files["start_frame"])
-    sec_c_first = sec_dir / (sec_files["caustics_pattern"] % sec_sf)
-    return sec_data, sec_dir, sec_c_first
+from ._operator_helpers import (
+    _ACTIVE_SESSIONS,
+    _MIN_STEP_INTERVAL_S,
+    _apply_scene_fps,
+    _build_simulation_config,
+    _close_session_entry,
+    _finalize_bake_result,
+    _load_manifest_for_rig,
+    _load_secondary_manifest_for_rig,
+    _make_app_timer_callback,
+    _parse_seed_str,
+    _resolve_blend_path,
+    _resolve_caustics_max_peak,
+    _resolve_custom_center_xy,
+    _warn_if_bake_center_mismatch,
+    cleanup_active_sessions,
+    compute_physika_fit_frames,
+    extract_manifest_max_splash,
+    resolve_fountain_origin_xy,
+)
 
 
 class HOY_OT_bake_water_caustics(bpy.types.Operator):
     bl_idname = "hoy_water.bake_sequence"
     bl_label = "Bake Water Caustics"
     bl_description = "Bake animated water height, normal, and HDR caustics OpenEXR sequences"
-    bl_options = {"REGISTER"}
+    bl_options: ClassVar[set[str]] = {"REGISTER"}
 
     _timer = None
     _token: str | None = None
@@ -385,10 +65,7 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
                 surface_height_path = _resolve_blend_path(
                     props.surface_height_path, label="Surface Height EXR"
                 )
-            elif (
-                bool(props.auto_sample_water_surface)
-                and baked_water_obj is not None
-            ):
+            elif bool(props.auto_sample_water_surface) and baked_water_obj is not None:
                 deps = context.evaluated_depsgraph_get()
                 z_offsets, sampled_cx, sampled_cy, _zw, is_non_planar = shader_nodes.sample_mesh_surface_height(
                     baked_water_obj,
@@ -593,7 +270,7 @@ class HOY_OT_apply_water_caustic_rig(bpy.types.Operator):
     bl_idname = "hoy_water.apply_water_caustic_rig"
     bl_label = "Apply Water Caustic Rig"
     bl_description = "Bind baked EXR sequences to water, floor, and gobo/shader projection rig"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -608,13 +285,15 @@ class HOY_OT_apply_water_caustic_rig(bpy.types.Operator):
                 f"Projection mode '{props.projection_mode}' requires a distinct Floor mesh object (cannot be the Water object).",
             )
             return {"CANCELLED"}
-        if str(props.projection_mode) in ("GOBO_PLUS_ABSORPTION", "LIGHT_GOBO"):
-            if not own_mod.is_obj_live(floor_obj) or floor_obj.type != "MESH":
-                self.report(
-                    {"ERROR"},
-                    f"Projection mode '{props.projection_mode}' requires a distinct, live Floor mesh object.",
-                )
-                return {"CANCELLED"}
+        if (
+            str(props.projection_mode) in ("GOBO_PLUS_ABSORPTION", "LIGHT_GOBO")
+            and (not own_mod.is_obj_live(floor_obj) or floor_obj.type != "MESH")
+        ):
+            self.report(
+                {"ERROR"},
+                f"Projection mode '{props.projection_mode}' requires a distinct, live Floor mesh object.",
+            )
+            return {"CANCELLED"}
 
         try:
             if context.view_layer is not None:
@@ -723,7 +402,7 @@ class HOY_OT_detach_water_caustic_rig(bpy.types.Operator):
     bl_idname = "hoy_water.detach_water_caustic_rig"
     bl_label = "Detach Water Caustic Rig"
     bl_description = "Restore original materials/Light Linking, remove managed gobo, and clean orphans"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     reconcile_only: bpy.props.BoolProperty(
         name="Reconcile Orphans Only",
@@ -760,7 +439,7 @@ class HOY_OT_build_gn_ripple_rig(bpy.types.Operator):
     bl_idname = "hoy_water.build_gn_ripple_rig"
     bl_label = "Build GN Ripple Rig"
     bl_description = "Attach Geometry Nodes Simulation Zone ripple rig to the water object"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -781,7 +460,7 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
     bl_idname = "hoy_water.build_gn_spray_rig"
     bl_label = "Build GN Spray Rig"
     bl_description = "Attach Geometry Nodes ballistic splash-spray emitter driven by baked foam EXR Channel B"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -796,26 +475,11 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
             files = manifest["files"]
             cfg = manifest["config"]
             shader_nodes.validate_declared_exr_assets(seq_dir, manifest, require_foam=True)
-            # Extract optional max splash defensively BEFORE rig-ID resolution or image refresh.
-            splash_vals: list[float] = []
-            raw_stats = manifest.get("stats")
-            raw_frames = raw_stats.get("frames") if isinstance(raw_stats, dict) else None
-            if isinstance(raw_frames, (list, tuple)):
-                for f in raw_frames:
-                    if isinstance(f, dict):
-                        sv = f.get("foam_splash_max")
-                        if isinstance(sv, (int, float)) and not isinstance(sv, bool):
-                            try:
-                                fv = float(sv)
-                            except (OverflowError, ValueError):
-                                continue
-                            splash_vals.append(fv)
-            max_splash = max(splash_vals) if splash_vals else None
+            max_splash = extract_manifest_max_splash(manifest)
 
             start_frame = int(files["start_frame"])
             num_frames = int(files["num_frames"])
             foam_first = seq_dir / (files["foam_pattern"] % start_frame)
-            # Pre-validate spray ownership and candidate budget before resolving rig IDs or reloading foam images.
             existing_spray_mod = gn_ripples.resolve_spray_modifier_for_rebuild(target)
             custom_center_xy = _resolve_custom_center_xy(props)
             cx, cy, _zw = shader_nodes.resolve_domain_center_and_z(
@@ -889,11 +553,9 @@ class HOY_OT_apply_water_preset(bpy.types.Operator):
     bl_idname = "hoy_water.apply_water_preset"
     bl_label = "Apply Preset"
     bl_description = "Populate simulation, emitter, and lookdev settings from the selected preset"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        import json
-
         props = context.scene.hoy_water_caustics
         try:
             presets_mod = _core_bridge.load_presets_module()
@@ -984,7 +646,7 @@ class HOY_OT_apply_impact_contact_rig(bpy.types.Operator):
     bl_idname = "hoy_water.apply_impact_contact_rig"
     bl_label = "Apply Impact Contact Rig"
     bl_description = "Attach non-destructive impact ripples, craters, animated whitewater foam, and splash crowns"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -1005,11 +667,7 @@ class HOY_OT_apply_impact_contact_rig(bpy.types.Operator):
                     "No impact spots provided and Include Center Ring is off; skipped impact contact rig.",
                 )
                 return {"CANCELLED"}
-            if props.fountain_origin_object is not None:
-                loc = props.fountain_origin_object.matrix_world.translation
-                ped_xy = (float(loc.x), float(loc.y))
-            else:
-                ped_xy = (float(props.fountain_origin_xy[0]), float(props.fountain_origin_xy[1]))
+            ped_xy = resolve_fountain_origin_xy(props)
             res = fountain_rigs.build_impact_contact_rig(
                 context.scene,
                 water_obj,
@@ -1061,7 +719,7 @@ class HOY_OT_build_fountain_stream_rig(bpy.types.Operator):
     bl_idname = "hoy_water.build_fountain_stream_rig"
     bl_label = "Build Fountain Stream Rig"
     bl_description = "Build configurable procedural arc jets with traveling beading and ballistic breakup droplets"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -1070,11 +728,7 @@ class HOY_OT_build_fountain_stream_rig(bpy.types.Operator):
         try:
             if context.view_layer is not None:
                 context.view_layer.update()
-            if props.fountain_origin_object is not None:
-                loc = props.fountain_origin_object.matrix_world.translation
-                origin_xy = (float(loc.x), float(loc.y))
-            else:
-                origin_xy = (float(props.fountain_origin_xy[0]), float(props.fountain_origin_xy[1]))
+            origin_xy = resolve_fountain_origin_xy(props)
             res = fountain_rigs.build_fountain_stream_rig(
                 context.scene,
                 water_obj=props.water_object,
@@ -1123,7 +777,7 @@ class HOY_OT_fit_physika_breakup_rig(bpy.types.Operator):
     bl_idname = "hoy_water.fit_physika_breakup_rig"
     bl_label = "Fit Physika Breakup Rig"
     bl_description = "Erode Physika liquid mesh, add analytic motion-blur velocity, and fit breakup droplets & landing spots"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -1136,20 +790,8 @@ class HOY_OT_fit_physika_breakup_rig(bpy.types.Operator):
         try:
             if context.view_layer is not None:
                 context.view_layer.update()
-            if props.fountain_origin_object is not None:
-                loc = props.fountain_origin_object.matrix_world.translation
-                origin_xy = (float(loc.x), float(loc.y))
-            else:
-                origin_xy = (float(props.fountain_origin_xy[0]), float(props.fountain_origin_xy[1]))
-            f0 = int(props.physika_fit_frame_start)
-            f1 = max(f0, int(props.physika_fit_frame_end))
-            n_samp = max(1, int(props.physika_fit_frame_samples))
-            if n_samp == 1 or f0 == f1:
-                fit_frames = (f0,)
-            else:
-                fit_frames = tuple(
-                    sorted({int(round(f0 + i * (f1 - f0) / (n_samp - 1))) for i in range(n_samp)})
-                )
+            origin_xy = resolve_fountain_origin_xy(props)
+            fit_frames = compute_physika_fit_frames(props)
             res = fountain_rigs.fit_physika_breakup_rig(
                 context.scene,
                 [liquid_obj],
@@ -1197,7 +839,7 @@ class HOY_OT_clear_fountain_contact_rigs(bpy.types.Operator):
     bl_idname = "hoy_water.clear_fountain_contact_rigs"
     bl_label = "Clear Fountain & Contact Rigs"
     bl_description = "Remove managed impact contact, fountain stream, and Physika breakup helpers"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         from . import fountain_rigs
@@ -1229,7 +871,7 @@ class HOY_OT_sync_lighting_preset(bpy.types.Operator):
     bl_idname = "hoy_water.sync_lighting_preset"
     bl_label = "Sync Lighting Preset"
     bl_description = "Synchronize managed caustic rig controls and gobos to the selected lighting preset"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -1273,7 +915,7 @@ class HOY_OT_fix_water_normals(bpy.types.Operator):
     bl_idname = "hoy_water.fix_water_normals"
     bl_label = "Fix Water Normals"
     bl_description = "Flip downward-facing open-sheet water mesh components so normals point toward +Z"
-    bl_options = {"REGISTER", "UNDO"}
+    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         props = context.scene.hoy_water_caustics
@@ -1321,3 +963,37 @@ CLASSES = (
     HOY_OT_fit_physika_breakup_rig,
     HOY_OT_clear_fountain_contact_rigs,
 )
+
+__all__ = [
+    "CLASSES",
+    "_ACTIVE_SESSIONS",
+    "_MIN_STEP_INTERVAL_S",
+    "HOY_OT_apply_impact_contact_rig",
+    "HOY_OT_apply_water_caustic_rig",
+    "HOY_OT_apply_water_preset",
+    "HOY_OT_bake_water_caustics",
+    "HOY_OT_build_fountain_stream_rig",
+    "HOY_OT_build_gn_ripple_rig",
+    "HOY_OT_build_gn_spray_rig",
+    "HOY_OT_clear_fountain_contact_rigs",
+    "HOY_OT_detach_water_caustic_rig",
+    "HOY_OT_fit_physika_breakup_rig",
+    "HOY_OT_fix_water_normals",
+    "HOY_OT_sync_lighting_preset",
+    "_apply_scene_fps",
+    "_build_simulation_config",
+    "_close_session_entry",
+    "_finalize_bake_result",
+    "_load_manifest_for_rig",
+    "_load_secondary_manifest_for_rig",
+    "_make_app_timer_callback",
+    "_parse_seed_str",
+    "_resolve_blend_path",
+    "_resolve_caustics_max_peak",
+    "_resolve_custom_center_xy",
+    "_warn_if_bake_center_mismatch",
+    "cleanup_active_sessions",
+    "compute_physika_fit_frames",
+    "extract_manifest_max_splash",
+    "resolve_fountain_origin_xy",
+]

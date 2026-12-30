@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 import os
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -18,8 +18,8 @@ TOOLS_DIR = REPO_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import stage3_analyze  # noqa: E402
-import verify_stage3_gpu  # noqa: E402
+import stage3_analyze
+import verify_stage3_gpu
 
 
 class TestStage3Analyze(unittest.TestCase):
@@ -459,13 +459,15 @@ class TestStage3Analyze(unittest.TestCase):
             rep_path.write_text('{"all_ok": true}', encoding="utf-8", newline="\n")
             from unittest import mock
 
-            with mock.patch.object(
-                stage3_analyze.os, "replace", side_effect=OSError("replace fail")
+            with (
+                mock.patch.object(
+                    stage3_analyze.os, "replace", side_effect=OSError("replace fail")
+                ),
+                self.assertRaises(OSError),
             ):
-                with self.assertRaises(OSError):
-                    stage3_analyze.analyze_stage3_dir(
-                        tdir, expected_run_id="abc", require_luxcore=True
-                    )
+                stage3_analyze.analyze_stage3_dir(
+                    tdir, expected_run_id="abc", require_luxcore=True
+                )
             self.assertEqual(json.loads(rep_path.read_text(encoding="utf-8")), {"all_ok": True})
             self.assertEqual(list(tdir.glob(".stage3_report.json.*.tmp")), [])
 
@@ -516,6 +518,7 @@ class TestStage3Analyze(unittest.TestCase):
         import json
         import tempfile
         from pathlib import Path
+
         import numpy as np
         import OpenImageIO as oiio
 
@@ -569,7 +572,7 @@ class TestStage3Analyze(unittest.TestCase):
                         "use_native_cpu": False,
                         "hybridbackforward_enable": True,
                         "hybridbackforward_lightpartition_opencl": 100.0,
-                        "pass_used": "DENOISED",
+                        "pass_used": "DENOISED",  # nosec B105
                     }
                 ),
                 encoding="utf-8",

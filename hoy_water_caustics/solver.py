@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 import math
 import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -21,10 +21,10 @@ from .emitters import EmitterSchedule
 
 __all__ = [
     "SIM_PHASES",
+    "IncrementalWaveSimulator",
     "LoopDiagnostics",
     "SimulatedFrame",
     "WaveSolver",
-    "IncrementalWaveSimulator",
     "laplacian_9pt",
     "simulate_height_frames",
 ]
@@ -170,7 +170,7 @@ class WaveSolver:
     def velocity_m_s(self) -> np.ndarray:
         return self._v
 
-    def clone(self) -> "WaveSolver":
+    def clone(self) -> WaveSolver:
         return WaveSolver(
             self._config,
             self._schedule,
@@ -559,7 +559,8 @@ class IncrementalWaveSimulator:
         deadline = _resolve_deadline(max_elapsed_s)
 
         if self._phase == "WARMUP":
-            assert self._solver_c1 is not None
+            if self._solver_c1 is None:
+                raise RuntimeError("Primary wave solver must be initialized in WARMUP phase")
             batch = min(MAX_SUBSTEPS_PER_UNIT, -self._warm_cursor)
             if self._warmup_frame_cb is None:
                 executed = self._solver_c1.step_substeps(
@@ -646,12 +647,14 @@ class IncrementalWaveSimulator:
             self._completed_units += 1
             return self._finish_frame()
 
-        assert self._solver_c1 is not None
+        if self._solver_c1 is None:
+            raise RuntimeError("Primary wave solver must be initialized in SIMULATE phase")
         batch = min(self._per_solver_sim_cap, self._substeps_per_frame - self._frame_sub_cursor)
         q_base_c1 = self._frame_idx * self._substeps_per_frame + self._frame_sub_cursor
         executed = 0
         if self._loop:
-            assert self._solver_c2 is not None
+            if self._solver_c2 is None:
+                raise RuntimeError("Secondary wave solver must be initialized for loop simulation")
             q_base_c2 = self._m_cycle + q_base_c1
             for offset in range(batch):
                 self._solver_c1.step_substep(q_base_c1 + offset)
