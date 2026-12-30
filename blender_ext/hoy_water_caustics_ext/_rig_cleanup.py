@@ -7,6 +7,7 @@ import logging
 import bpy
 
 from . import _rig_ownership as own_mod
+from ._rig_bindings import _filter_removable_water_keys
 
 _log = logging.getLogger(__name__)
 
@@ -436,20 +437,7 @@ def _detach_water_rig(water_obj, floor_obj, restored_floors: set, stats: dict) -
     warnings.extend(warns_w)
     _purge_freed_mats(freed_recv_mats)
 
-    keys_to_del = tuple(
-        k
-        for k in own_mod._WATER_KEYS
-        if not (
-            k == own_mod.KEY_WATER_SUBSURF_UID
-            and own_mod.has_stored_uid(water_obj, k)
-            and own_mod.has_water_subsurf_candidate(water_obj)
-        )
-        and not (
-            k == own_mod.KEY_WATER_SPRAY_UID
-            and own_mod.has_stored_uid(water_obj, k)
-            and own_mod.has_managed_spray_candidate(water_obj)
-        )
-    )
+    keys_to_del = _filter_removable_water_keys(water_obj, own_mod._WATER_KEYS)
     own_mod._del_keys(water_obj, keys_to_del)
 
 

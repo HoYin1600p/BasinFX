@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import time
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 import numpy as np
 
 from ._splat import bilinear_sample_2d, gaussian_blur_2d
-from .caustics import BathymetryAcceleration, compute_normals_and_gradients, prepare_bathymetry
+from .caustics import (
+    BathymetryAcceleration,
+    compute_normals_and_gradients,
+    prepare_bathymetry,
+    validate_surface_height_grid,
+)
 from .config import (
     ConfigValidationError,
-    ExrIOError,
     ResolvedStepping,
     SimulationConfig,
     SolverNumericalError,
@@ -21,8 +25,8 @@ from .config import (
 from .solver import laplacian_9pt
 
 __all__ = [
-    "FoamFrameResult",
     "FoamAccumulator",
+    "FoamFrameResult",
     "compute_foam_sequence",
 ]
 
@@ -78,16 +82,7 @@ class FoamAccumulator:
             math.sqrt(2.0 * _FOAM_DIFFUSIVITY_M2_S * self._dt_frame) / self._dx,
         )
 
-        surf_f64: np.ndarray | None = None
-        if surface_height_m is not None:
-            s_arr = np.asarray(surface_height_m)
-            if s_arr.ndim != 2 or s_arr.shape != (r, r):
-                raise ConfigValidationError(
-                    f"surface_height_m shape {s_arr.shape} does not match config.resolution={r}."
-                )
-            surf_f64 = np.asarray(s_arr, dtype=np.float64)
-            if not bool(np.all(np.isfinite(surf_f64))):
-                raise ExrIOError("surface_height_m contains NaN or Inf values.")
+        surf_f64 = validate_surface_height_grid(surface_height_m, r)
 
         if bathy is not None:
             if bathy.bathymetry_m.shape != (r, r):

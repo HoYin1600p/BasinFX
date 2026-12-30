@@ -1,5 +1,8 @@
 ---
 engines:
+  metric:
+    exclude_paths:
+      - "tests/**"
   lizard:
     exclude_paths:
       - "tests/**"

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import time
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -22,21 +22,21 @@ from .config import (
 )
 
 __all__ = [
-    "ChannelRayDiagnostics",
-    "CausticsResult",
     "BathymetryAcceleration",
-    "prepare_bathymetry",
-    "compute_normals_and_gradients",
+    "CausticsResult",
+    "ChannelRayDiagnostics",
+    "FrameOpticsStepper",
+    "apply_soft_knee_cap",
+    "compute_frame_optics",
     "compute_normals",
-    "encode_opengl_normal",
+    "compute_normals_and_gradients",
     "decode_opengl_normal",
+    "effective_caustics_blur_px",
+    "encode_opengl_normal",
+    "gaussian_blur_2d",
+    "prepare_bathymetry",
     "refract_snell",
     "trace_bathymetry_dda",
-    "gaussian_blur_2d",
-    "effective_caustics_blur_px",
-    "apply_soft_knee_cap",
-    "FrameOpticsStepper",
-    "compute_frame_optics",
 ]
 
 _WET_DEPTH_EPS: float = 1e-4
@@ -45,6 +45,24 @@ _MIN_COS_I: float = 1e-6
 _MIN_NEG_TZ: float = 1e-5
 _LIT_GREEN_THRESHOLD: float = 0.05
 _TIMED_SUBBATCH_MAX_RAYS: int = 65_536
+
+
+def validate_surface_height_grid(
+    surface_height_m: np.ndarray | None,
+    resolution: int,
+) -> np.ndarray | None:
+    """Validate optional rest-surface height grid shape and finiteness."""
+    if surface_height_m is None:
+        return None
+    s_arr = np.asarray(surface_height_m)
+    if s_arr.ndim != 2 or s_arr.shape != (resolution, resolution):
+        raise ConfigValidationError(
+            f"surface_height_m shape {s_arr.shape} does not match config.resolution={resolution}."
+        )
+    surf_f64 = np.asarray(s_arr, dtype=np.float64)
+    if not bool(np.all(np.isfinite(surf_f64))):
+        raise ExrIOError("surface_height_m contains NaN or Inf values.")
+    return surf_f64
 
 
 # ---------------------------------------------------------------------------
@@ -405,18 +423,7 @@ class FrameOpticsStepper:
             raise ConfigValidationError(
                 f"Bathymetry acceleration mode ({bathy.mode!r}) does not match config.mode ({config.mode!r})."
             )
-        if surface_height_m is not None:
-            s_arr = np.asarray(surface_height_m)
-            if s_arr.ndim != 2 or s_arr.shape != (r, r):
-                raise ConfigValidationError(
-                    f"surface_height_m shape {s_arr.shape} does not match config.resolution={r}."
-                )
-            surf_f64 = np.asarray(s_arr, dtype=np.float64)
-            if not bool(np.all(np.isfinite(surf_f64))):
-                raise ExrIOError("surface_height_m contains NaN or Inf values.")
-            self._surface_height: np.ndarray | None = surf_f64
-        else:
-            self._surface_height = None
+        self._surface_height: np.ndarray | None = validate_surface_height_grid(surface_height_m, r)
 
         self._config = config
         self._r = r
@@ -763,6 +770,63 @@ class FrameOpticsStepper:
 
         return not self._complete
 
+    def _finalize_channel_plane(
+        self,
+        ch_src: int,
+        blur_sigma: float,
+        cap: float | None,
+    ) -> tuple[np.ndarray, float, float, float, float]:
+        plane = self._accum[ch_src]
+        plane[~self._wet_mask] = 0.0
+        raw_mean = float(np.mean(plane))
+        blurred = gaussian_blur_2d(plane, blur_sigma, self._mode)
+        blurred[~self._wet_mask] = 0.0
+        mean_after_blur = float(np.mean(blurred))
+
+        should_norm = self._mode == "periodic" and self._fully_wet and mean_after_blur > 1e-12
+        if should_norm:
+            gain = 1.0 / mean_after_blur
+            blurred *= gain
+        else:
+            gain = 1.0
+
+        lift_alpha = 0.0
+        residual_energy = 0.0
+        if cap is not None:
+            blurred, lift_alpha, residual_energy = apply_soft_knee_cap(
+                blurred,
+                cap,
+                preserve_mean=should_norm,
+                wet_mask=self._wet_mask,
+            )
+
+        return np.maximum(blurred, 0.0).astype(np.float32), raw_mean, gain, lift_alpha, residual_energy
+
+    def _build_channel_diag(
+        self,
+        ch: int,
+        ch_src: int,
+        raw_mean: float,
+        gain: float,
+        lift_alpha: float,
+        residual_energy: float,
+        total_rays: float,
+    ) -> ChannelRayDiagnostics:
+        return ChannelRayDiagnostics(
+            ior=float(self._channel_iors[ch]),
+            raw_mean_irradiance=raw_mean,
+            normalization_gain=gain,
+            valid_ray_fraction=float(self._valid_count[ch_src]) / total_rays,
+            dry_origin_fraction=float(self._dry_origin_count[ch_src]) / total_rays,
+            dry_hit_fraction=float(self._dry_hit_count[ch_src]) / total_rays,
+            invalid_refract_fraction=float(self._invalid_refract_count[ch_src]) / total_rays,
+            escaped_ray_fraction=float(self._escaped_count[ch_src]) / total_rays,
+            unconverged_ray_fraction=float(self._unconverged_count[ch_src]) / total_rays,
+            bathymetry_max_residual_m=float(self._max_residual[ch_src]),
+            soft_knee_lift_alpha=lift_alpha,
+            soft_knee_residual_energy=residual_energy,
+        )
+
     def finalize(self) -> CausticsResult:
         if not self._complete:
             raise WaterCausticsError("FrameOpticsStepper.finalize() called before step_chunk() finished.")
@@ -777,94 +841,22 @@ class FrameOpticsStepper:
 
         if self._identical_iors:
             # RGB IOR-offset dispersion disabled: trace once and replicate channel 0 to 1 and 2.
-            plane = self._accum[0]
-            plane[~self._wet_mask] = 0.0
-            raw_mean = float(np.mean(plane))
-            blurred = gaussian_blur_2d(plane, blur_sigma, self._mode)
-            blurred[~self._wet_mask] = 0.0
-            mean_after_blur = float(np.mean(blurred))
-
-            if self._mode == "periodic" and self._fully_wet and mean_after_blur > 1e-12:
-                gain = 1.0 / mean_after_blur
-                blurred *= gain
-            else:
-                gain = 1.0
-
-            lift_alpha = 0.0
-            residual_energy = 0.0
-            if cap is not None:
-                blurred, lift_alpha, residual_energy = apply_soft_knee_cap(
-                    blurred,
-                    cap,
-                    preserve_mean=(
-                        self._mode == "periodic" and self._fully_wet and mean_after_blur > 1e-12
-                    ),
-                    wet_mask=self._wet_mask,
-                )
-
-            ch0_f32 = np.maximum(blurred, 0.0).astype(np.float32)
+            ch0_f32, raw_mean, gain, lift_alpha, residual_energy = self._finalize_channel_plane(
+                0, blur_sigma, cap
+            )
             for ch in range(3):
                 caustics_rgb[..., ch] = ch0_f32
                 channel_diags.append(
-                    ChannelRayDiagnostics(
-                        ior=float(self._channel_iors[ch]),
-                        raw_mean_irradiance=raw_mean,
-                        normalization_gain=gain,
-                        valid_ray_fraction=float(self._valid_count[0]) / total_rays,
-                        dry_origin_fraction=float(self._dry_origin_count[0]) / total_rays,
-                        dry_hit_fraction=float(self._dry_hit_count[0]) / total_rays,
-                        invalid_refract_fraction=float(self._invalid_refract_count[0]) / total_rays,
-                        escaped_ray_fraction=float(self._escaped_count[0]) / total_rays,
-                        unconverged_ray_fraction=float(self._unconverged_count[0]) / total_rays,
-                        bathymetry_max_residual_m=float(self._max_residual[0]),
-                        soft_knee_lift_alpha=lift_alpha,
-                        soft_knee_residual_energy=residual_energy,
-                    )
+                    self._build_channel_diag(ch, 0, raw_mean, gain, lift_alpha, residual_energy, total_rays)
                 )
         else:
             for ch in range(3):
-                plane = self._accum[ch]
-                plane[~self._wet_mask] = 0.0
-                raw_mean = float(np.mean(plane))
-                blurred = gaussian_blur_2d(plane, blur_sigma, self._mode)
-                blurred[~self._wet_mask] = 0.0
-                mean_after_blur = float(np.mean(blurred))
-
-                if self._mode == "periodic" and self._fully_wet and mean_after_blur > 1e-12:
-                    gain = 1.0 / mean_after_blur
-                    blurred *= gain
-                else:
-                    gain = 1.0
-
-                lift_alpha = 0.0
-                residual_energy = 0.0
-                if cap is not None:
-                    blurred, lift_alpha, residual_energy = apply_soft_knee_cap(
-                        blurred,
-                        cap,
-                        preserve_mean=(
-                            self._mode == "periodic" and self._fully_wet and mean_after_blur > 1e-12
-                        ),
-                        wet_mask=self._wet_mask,
-                    )
-
-                caustics_rgb[..., ch] = np.maximum(blurred, 0.0).astype(np.float32)
-
+                plane_f32, raw_mean, gain, lift_alpha, residual_energy = self._finalize_channel_plane(
+                    ch, blur_sigma, cap
+                )
+                caustics_rgb[..., ch] = plane_f32
                 channel_diags.append(
-                    ChannelRayDiagnostics(
-                        ior=float(self._channel_iors[ch]),
-                        raw_mean_irradiance=raw_mean,
-                        normalization_gain=gain,
-                        valid_ray_fraction=float(self._valid_count[ch]) / total_rays,
-                        dry_origin_fraction=float(self._dry_origin_count[ch]) / total_rays,
-                        dry_hit_fraction=float(self._dry_hit_count[ch]) / total_rays,
-                        invalid_refract_fraction=float(self._invalid_refract_count[ch]) / total_rays,
-                        escaped_ray_fraction=float(self._escaped_count[ch]) / total_rays,
-                        unconverged_ray_fraction=float(self._unconverged_count[ch]) / total_rays,
-                        bathymetry_max_residual_m=float(self._max_residual[ch]),
-                        soft_knee_lift_alpha=lift_alpha,
-                        soft_knee_residual_energy=residual_energy,
-                    )
+                    self._build_channel_diag(ch, ch, raw_mean, gain, lift_alpha, residual_energy, total_rays)
                 )
 
         ch_tuple = (channel_diags[0], channel_diags[1], channel_diags[2])

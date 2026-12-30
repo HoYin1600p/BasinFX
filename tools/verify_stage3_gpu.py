@@ -11,38 +11,24 @@ import csv
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess  # nosec B404
 import tempfile
-from typing import Sequence
 import uuid
+from collections.abc import Sequence
+from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import gpu_lease  # noqa: E402
-import stage3_analyze  # noqa: E402
-import win_job_runner  # noqa: E402
+import gpu_lease
+import stage3_analyze
+import win_job_runner
+from build_extension import _resolve_default_blender_exe
 
-DEFAULT_BLENDER_EXE = Path(r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe")
 DEFAULT_LUXCORE_PROFILE = Path(r"H:\Blender\luxcore-profile")
-
-
-def _resolve_default_blender_exe() -> Path:
-    env_exe = os.environ.get("BLENDER_EXE", "").strip()
-    if env_exe:
-        return Path(env_exe)
-    found = shutil.which("blender")
-    if found:
-        return Path(found)
-    if os.name == "nt":
-        return DEFAULT_BLENDER_EXE
-    if sys.platform == "darwin":
-        return Path("/Applications/Blender.app/Contents/MacOS/Blender")
-    return Path("/usr/bin/blender")
 
 
 def _get_parent_image_name(ppid: int | None = None) -> str | None:
@@ -391,7 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ext_dir.mkdir(parents=True, exist_ok=True)
 
                 # Build & install fresh extension into isolated profile.
-                import build_extension  # noqa: E402
+                import build_extension
 
                 ext_zip = build_extension.build_extension_zip(tdir / "dist", blender_exe=args.blender_exe)
                 env = dict(os.environ)

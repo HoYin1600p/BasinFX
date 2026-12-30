@@ -496,6 +496,15 @@ class BaseSequenceSession:
         self._stage_label = "Complete"
         self._completed_units = self._total_units
 
+    def _dispatch_state_from_map(
+        self,
+        handlers: Mapping[str, Callable[[], bool | None]],
+    ) -> bool | None:
+        handler = handlers.get(self._state)
+        if handler is None:
+            raise ExrIOError(f"Unknown {self._session_label} state: {self._state!r}")
+        return handler()
+
     def _dispatch_state(self) -> bool | None:
         raise NotImplementedError
 

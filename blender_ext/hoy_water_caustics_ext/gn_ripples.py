@@ -1607,11 +1607,39 @@ def refresh_gn_spray_rig_inputs(
     preserved_user_inputs = _capture_spray_user_inputs(mod)
     ng = _build_spray_node_group(mode, tile_world_xy=tile_world_xy)
     mod.node_group = ng
+    _refresh_spray_modifier_inputs(
+        mod, ng, preserved_user_inputs,
+        foam_img=foam_img, cx=cx, cy=cy, domain_size_m=domain_size_m,
+        eff_radius=eff_radius, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop,
+    )
+
+
+def _apply_spray_mod_inputs(mod, ng, values: dict[str, object]) -> None:
     id_map = {
         item.name: item.identifier
         for item in ng.interface.items_tree
         if getattr(item, "in_out", None) == "INPUT"
     }
+    for key, val in values.items():
+        ident = id_map.get(key)
+        if ident is not None:
+            _set_mod_input(mod, ident, val)
+
+
+def _refresh_spray_modifier_inputs(
+    mod,
+    ng,
+    preserved_user_inputs: dict[str, object],
+    *,
+    foam_img,
+    cx: float,
+    cy: float,
+    domain_size_m: float,
+    eff_radius: float,
+    start_frame: int,
+    num_frames: int,
+    is_loop: bool,
+) -> None:
     updates = dict(preserved_user_inputs)
     updates.update({
         "Foam Image": foam_img,
@@ -1623,10 +1651,7 @@ def refresh_gn_spray_rig_inputs(
         "Num Frames": int(num_frames),
         "Loop Sequence": bool(is_loop),
     })
-    for key, val in updates.items():
-        ident = id_map.get(key)
-        if ident is not None:
-            _set_mod_input(mod, ident, val)
+    _apply_spray_mod_inputs(mod, ng, updates)
 
 
 def resolve_spray_modifier_for_rebuild(target_obj):
@@ -1698,31 +1723,26 @@ def build_gn_spray_rig(
     mod.node_group = ng
     target_obj[own_mod.KEY_WATER_SPRAY_UID] = int(mod.persistent_uid)
 
-    id_map = {
-        item.name: item.identifier
-        for item in ng.interface.items_tree
-        if getattr(item, "in_out", None) == "INPUT"
-    }
-    values = {
-        "Foam Image": foam_img,
-        "Domain Center X": float(cx),
-        "Domain Center Y": float(cy),
-        "Domain Size": float(domain_size_m),
-        "Active Radius": float(eff_radius),
-        "Start Frame": int(start_frame),
-        "Num Frames": int(num_frames),
-        "Loop Sequence": bool(is_loop),
-        "Spray Density": float(spray_density),
-        "Splash Threshold": float(spray_threshold),
-        "Launch Speed": float(launch_speed),
-        "Gravity": float(gravity),
-        "Droplet Radius": float(droplet_radius),
-        "Lifetime": float(lifetime_s),
-    }
-    for key, val in values.items():
-        ident = id_map.get(key)
-        if ident is not None:
-            _set_mod_input(mod, ident, val)
+    _apply_spray_mod_inputs(
+        mod,
+        ng,
+        {
+            "Foam Image": foam_img,
+            "Domain Center X": float(cx),
+            "Domain Center Y": float(cy),
+            "Domain Size": float(domain_size_m),
+            "Active Radius": float(eff_radius),
+            "Start Frame": int(start_frame),
+            "Num Frames": int(num_frames),
+            "Loop Sequence": bool(is_loop),
+            "Spray Density": float(spray_density),
+            "Splash Threshold": float(spray_threshold),
+            "Launch Speed": float(launch_speed),
+            "Gravity": float(gravity),
+            "Droplet Radius": float(droplet_radius),
+            "Lifetime": float(lifetime_s),
+        },
+    )
 
     from . import fountain_rigs
 

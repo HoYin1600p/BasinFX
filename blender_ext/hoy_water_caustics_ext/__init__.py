@@ -1,13 +1,13 @@
 """HoY Water Caustics Blender 5.2 LTS Extension."""
 
+import contextlib
 import logging
 
 import bpy
 from bpy.app.handlers import persistent
 
-from . import _core_bridge
+from . import _core_bridge, operators
 from . import _rig_ownership as own_mod
-from . import operators
 
 _log = logging.getLogger(__name__)
 
@@ -781,10 +781,8 @@ def unregister() -> None:
     global _RECONCILE_TIMER_PENDING
     operators.cleanup_active_sessions()
     if bpy.app.timers.is_registered(_deferred_reconcile):
-        try:
+        with contextlib.suppress(Exception):
             bpy.app.timers.unregister(_deferred_reconcile)
-        except Exception:  # noqa: BLE001
-            pass
     _RECONCILE_TIMER_PENDING = False
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)

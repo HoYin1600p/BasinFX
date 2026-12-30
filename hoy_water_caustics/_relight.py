@@ -587,10 +587,7 @@ class RelightSession(BaseSequenceSession):
             "FINALIZE": self._step_finalize,
             "COMMIT": self._step_commit,
         }
-        handler = handlers.get(self._state)
-        if handler is None:
-            raise ExrIOError(f"Unknown RelightSession state: {self._state!r}")
-        return handler()
+        return self._dispatch_state_from_map(handlers)
 
     def close(self) -> None:
         """Idempotently release locks and clean uncommitted stage."""
