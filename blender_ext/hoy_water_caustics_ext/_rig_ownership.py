@@ -643,7 +643,12 @@ def bind_water_managed_material(water_obj, managed_mat) -> None:
     water_obj[KEY_WATER_MANAGED_MAT] = managed_mat
 
 
-def restore_floor_binding(floor_obj, *, defer_sun_release: bool = False) -> tuple[bool, list[str]]:
+def restore_floor_binding(
+    floor_obj,
+    *,
+    defer_sun_release: bool = False,
+    freed_mats_out: list | None = None,
+) -> tuple[bool, list[str]]:
     """Restore floor_obj's original material/slot cleanly while keeping isolated mesh copies."""
     warnings: list[str] = []
     if floor_obj is None:
@@ -727,7 +732,11 @@ def restore_floor_binding(floor_obj, *, defer_sun_release: bool = False) -> tupl
         keys_to_clear = _FLOOR_MAT_KEYS
 
     _del_keys(floor_obj, keys_to_clear)
-    _remove_mat_if_unused(managed_mat)
+    if managed_mat is not None:
+        if freed_mats_out is not None:
+            freed_mats_out.append(managed_mat)
+        else:
+            _remove_mat_if_unused(managed_mat)
     return restored, warnings
 
 

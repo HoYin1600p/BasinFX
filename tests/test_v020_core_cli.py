@@ -1151,6 +1151,65 @@ class TestRound3CoreRegressions(unittest.TestCase):
             self.assertTrue(tampered_fin)
             self.assertFalse(out_fin.exists())
 
+    def test_relight_in_place_rejects_same_generation_manifest_edit_before_commit(self) -> None:
+        from hoy_water_caustics._recovery import read_exr_generation_id
+
+        cfg = SimulationConfig(
+            resolution=16,
+            num_frames=2,
+            warmup_frames=0,
+            rays_per_cell_axis=1,
+            dispersion=False,
+            depth_m=1.4,
+            ior=1.333,
+            initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+            rain=EmitterRainConfig(enabled=False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src = tdir / "src"
+            m_src = bake_sequence_to_dir(cfg, src)
+            orig_gen = str(m_src["generation_id"])
+
+            for field_name, new_value in (("depth_m", 2.0), ("ior", 1.5)):
+                live_dir = tdir / f"in_place_{field_name}"
+                shutil.copytree(src, live_dir)
+                mp = live_dir / "manifest.json"
+                caustics_p = live_dir / "caustics_0001.exr"
+                orig_caustics_bytes = caustics_p.read_bytes()
+
+                sess = RelightSession(
+                    live_dir,
+                    live_dir,
+                    overwrite=True,
+                    allow_in_place=True,
+                )
+                tampered = False
+                tampered_bytes = b""
+                with self.assertRaises(OutputDirectoryUnsafeError, msg=field_name):
+                    while sess.step_unit():
+                        if not tampered and sess.state == "COMMIT":
+                            data = json.loads(mp.read_text(encoding="utf-8"))
+                            data["config"][field_name] = new_value
+                            self.assertEqual(data["generation_id"], orig_gen)
+                            tampered_text = json.dumps(data, indent=2) + "\n"
+                            mp.write_text(tampered_text, encoding="utf-8")
+                            tampered_bytes = mp.read_bytes()
+                            tampered = True
+
+                self.assertTrue(tampered, field_name)
+                self.assertEqual(sess.state, "FAILED", field_name)
+                # Live source directory must NOT have been overwritten by the staged relight.
+                self.assertEqual(mp.read_bytes(), tampered_bytes, field_name)
+                self.assertEqual(caustics_p.read_bytes(), orig_caustics_bytes, field_name)
+                self.assertEqual(read_exr_generation_id(caustics_p), orig_gen, field_name)
+                # Uncommitted stage/journal siblings should be cleaned up.
+                leftover = [
+                    p.name for p in tdir.iterdir()
+                    if p.name.startswith(f".{live_dir.name}.") and not p.name.endswith(".lock")
+                ]
+                self.assertEqual(leftover, [], f"{field_name} left siblings: {leftover}")
+
 
 if __name__ == "__main__":
     unittest.main()

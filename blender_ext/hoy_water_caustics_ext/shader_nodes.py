@@ -1258,9 +1258,44 @@ def _extract_orig_base_and_roughness(orig_mat) -> tuple[tuple[float, float, floa
             rg_sock = node.inputs.get("Roughness")
             bc = default_color
             rg = default_rough
-            if bc_sock is not None and not bc_sock.is_linked:
-                v = bc_sock.default_value
-                bc = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+            if bc_sock is not None:
+                if not bc_sock.is_linked:
+                    v = bc_sock.default_value
+                    bc = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+                else:
+                    # Unwrap managed caustic splice group(s) so unlinked floor colors survive replace -> splice -> replace.
+                    cur_sock = bc_sock
+                    seen_nodes: set = set()
+                    while cur_sock is not None and cur_sock.is_linked:
+                        active_lk = next(
+                            (
+                                lk
+                                for lk in cur_sock.links
+                                if not getattr(lk, "is_muted", False)
+                                and getattr(lk, "is_valid", True) is not False
+                            ),
+                            None,
+                        )
+                        if active_lk is None:
+                            cur_sock = None
+                            break
+                        up_node = active_lk.from_node
+                        if (
+                            up_node is None
+                            or up_node in seen_nodes
+                            or not bool(own_mod._get_prop(up_node, "hoy_water_caustic_splice"))
+                        ):
+                            cur_sock = None
+                            break
+                        seen_nodes.add(up_node)
+                        in_bc = up_node.inputs.get("Base Color")
+                        if in_bc is None:
+                            cur_sock = None
+                            break
+                        cur_sock = in_bc
+                    if cur_sock is not None and not cur_sock.is_linked:
+                        v = cur_sock.default_value
+                        bc = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
             if rg_sock is not None and not rg_sock.is_linked:
                 rg = float(rg_sock.default_value)
             return bc, rg
@@ -1779,6 +1814,7 @@ def _snapshot_gobo_state(gobo_obj, scene) -> dict | None:
         ls_mod.KEY_GOBO_BUILD_DESC,
         ls_mod.KEY_GOBO_SUN_DIR,
         ls_mod.KEY_GOBO_BASE_ENERGY,
+        ls_mod.KEY_GOBO_PENDING_REBUILD,
         ll_mod.KEY_GOBO_MANAGED_LL_COL,
     )
     ll = getattr(gobo_obj, "light_linking", None)
@@ -1846,6 +1882,7 @@ def _restore_gobo_state(gobo_obj, prev_state: dict | None, scene) -> None:
             "hoy_water_gobo_build_desc",
             "hoy_water_gobo_sun_dir",
             "hoy_water_gobo_base_energy",
+            "hoy_water_gobo_pending_rebuild",
             ll_mod.KEY_GOBO_MANAGED_LL_COL,
         ):
             if k in prev_state["idprops"]:
@@ -2676,6 +2713,14 @@ def apply_water_caustic_rig(
     # Reconcile orphaned rigs now that ALL read-only preflight passed.
     own_mod.reconcile_orphaned_rigs(scene=scene)
 
+    if target_materials:
+        for m in target_materials:
+            if m is not None and not own_mod._is_valid_datablock(m):
+                raise ValueError(
+                    "An explicit target_materials entry is no longer valid after orphan "
+                    "reconciliation (it may have been an orphaned managed material copy)."
+                )
+
     warnings: list[str] = list(mode_warnings)
     if tile_world_xy and mode == "bounded":
         warnings.append(
@@ -2745,12 +2790,27 @@ def apply_water_caustic_rig(
                     snap["data"].materials.pop()
                 for di, dm in enumerate(snap["data_mats"]):
                     if di < len(snap["data"].materials):
+                        if dm is not None and not own_mod._is_valid_datablock(dm):
+                            continue
                         snap["data"].materials[di] = dm
             for si, slink, smat in snap["slots"]:
                 if si < len(ob.material_slots):
                     slot = ob.material_slots[si]
+                    if smat is not None and not own_mod._is_valid_datablock(smat):
+                        fallback = None
+                        for mk, ik in (
+                            (own_mod.KEY_FLOOR_ORIG_MAT, own_mod.KEY_FLOOR_ORIG_SLOT_IDX),
+                            (own_mod.KEY_WATER_ORIG_MAT, own_mod.KEY_WATER_SLOT_IDX),
+                        ):
+                            if si == int(snap["idprops"].get(ik, -1)):
+                                cand = snap["idprops"].get(mk)
+                                if cand is not None and own_mod._is_valid_datablock(cand):
+                                    fallback = cand
+                                    break
+                        smat = fallback
                     if slink == "DATA":
-                        slot.material = None
+                        if slot.link == "OBJECT":
+                            slot.material = None
                         slot.link = "DATA"
                         if getattr(ob.data, "users", 1) == 1:
                             slot.material = smat
@@ -2787,8 +2847,11 @@ def apply_water_caustic_rig(
         else None
     )
     prev_freed_recv: list = []
+    prev_freed_floor_mats: list = []
+    deferred_floor_releases: list[tuple[object, object]] = []
     prev_recv_snaps: list = []
     prev_spliced_mat_state: list[tuple[object, object]] = []
+    splice_journal: dict = {}
     gobos_to_remove: list = []
     old_gobo_data_to_remove: list = []
     staged_splice_ngs: list[tuple[object, str, object | None]] = []  # (new_ng, canon_name, old_ng)
@@ -3049,10 +3112,25 @@ def apply_water_caustic_rig(
             and floor_obj.type == "MESH"
             and not splice_into_existing_material
         ):
-            f_slot_idx = max(
-                0,
-                min(int(getattr(floor_obj, "active_material_index", 0)), max(0, len(floor_obj.material_slots) - 1)),
-            )
+            if (
+                floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id
+                and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj
+            ):
+                f_slot_idx = max(
+                    0,
+                    min(
+                        int(own_mod._get_prop(floor_obj, own_mod.KEY_FLOOR_ORIG_SLOT_IDX, 0)),
+                        max(0, len(floor_obj.material_slots) - 1),
+                    ),
+                )
+            else:
+                f_slot_idx = max(
+                    0,
+                    min(
+                        int(getattr(floor_obj, "active_material_index", 0)),
+                        max(0, len(floor_obj.material_slots) - 1),
+                    ),
+                )
             f_slot_mat = floor_obj.material_slots[f_slot_idx].material if len(floor_obj.material_slots) > 0 else None
             orig_floor_mat = cs_mod._resolve_slot_original_material(floor_obj, f_slot_idx, f_slot_mat, rig_id)
             floor_mat = build_floor_material(
@@ -3226,27 +3304,43 @@ def apply_water_caustic_rig(
         if effective_mode == "LIGHT_GOBO":
             if prev_floor is not None:
                 if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                    _restored, w_list = own_mod.restore_floor_binding(prev_floor)
-                    warnings.extend(w_list)
                     recorded_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
-                    if recorded_sun is not None:
-                        released_pairs.add((id(recorded_sun), id(prev_floor)))
+                    _restored, w_list = own_mod.restore_floor_binding(
+                        prev_floor,
+                        defer_sun_release=True,
+                        freed_mats_out=prev_freed_floor_mats,
+                    )
+                    warnings.extend(w_list)
+                    if prev_floor is not floor_obj and recorded_sun is not None:
+                        deferred_floor_releases.append((prev_floor, recorded_sun))
                 elif prev_floor is not floor_obj:
-                    _release_once(prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ), prev_floor, prev_gobo)
+                    f_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
+                    if f_sun is not None:
+                        deferred_floor_releases.append((prev_floor, f_sun))
         elif effective_mode == "GOBO_PLUS_ABSORPTION":
             if prev_floor is not None and prev_floor is not floor_obj:
                 if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
                     recorded_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
-                    _r, w_list = own_mod.restore_floor_binding(prev_floor)
+                    _r, w_list = own_mod.restore_floor_binding(
+                        prev_floor,
+                        defer_sun_release=True,
+                        freed_mats_out=prev_freed_floor_mats,
+                    )
                     warnings.extend(w_list)
                     if recorded_sun is not None:
-                        released_pairs.add((id(recorded_sun), id(prev_floor)))
+                        deferred_floor_releases.append((prev_floor, recorded_sun))
                 else:
-                    _release_once(prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ), prev_floor, prev_gobo)
+                    f_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
+                    if f_sun is not None:
+                        deferred_floor_releases.append((prev_floor, f_sun))
             if floor_obj is not None and floor_obj.type == "MESH":
                 if splice_into_existing_material:
                     if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                        _r, w_list = own_mod.restore_floor_binding(floor_obj, defer_sun_release=True)
+                        _r, w_list = own_mod.restore_floor_binding(
+                            floor_obj,
+                            defer_sun_release=True,
+                            freed_mats_out=prev_freed_floor_mats,
+                        )
                         warnings.extend(w_list)
                 else:
                     warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
@@ -3259,13 +3353,27 @@ def apply_water_caustic_rig(
                     gobos_to_remove.append(g_old)
             if prev_floor is not None and prev_floor is not floor_obj:
                 if prev_floor.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and prev_floor.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                    _r, w_list = own_mod.restore_floor_binding(prev_floor)
+                    recorded_sun = prev_floor.get(own_mod.KEY_FLOOR_SUN_OBJ)
+                    _r, w_list = own_mod.restore_floor_binding(
+                        prev_floor,
+                        defer_sun_release=True,
+                        freed_mats_out=prev_freed_floor_mats,
+                    )
                     warnings.extend(w_list)
+                    if recorded_sun is not None:
+                        deferred_floor_releases.append((prev_floor, recorded_sun))
             if floor_obj is not None and floor_obj.type == "MESH":
                 if splice_into_existing_material:
                     if floor_obj.get(own_mod.KEY_FLOOR_RIG_ID) == rig_id and floor_obj.get(own_mod.KEY_FLOOR_OWNER_OBJ) is water_obj:
-                        _r, w_list = own_mod.restore_floor_binding(floor_obj)
+                        recorded_sun = floor_obj.get(own_mod.KEY_FLOOR_SUN_OBJ)
+                        _r, w_list = own_mod.restore_floor_binding(
+                            floor_obj,
+                            defer_sun_release=True,
+                            freed_mats_out=prev_freed_floor_mats,
+                        )
                         warnings.extend(w_list)
+                        if recorded_sun is not None:
+                            deferred_floor_releases.append((floor_obj, recorded_sun))
                 else:
                     warnings.extend(own_mod.bind_floor_managed_material(floor_obj, water_obj, rig_id, floor_mat))
             else:
@@ -3299,6 +3407,7 @@ def apply_water_caustic_rig(
                 splice_ng_absorb=splice_ng_absorb,
                 assignments=receiver_assignments,
                 plan_warnings=receiver_plan_warnings,
+                journal_out=splice_journal,
             )
             warnings.extend(sp_warns)
 
@@ -3314,14 +3423,52 @@ def apply_water_caustic_rig(
                     old_sun_obj=(prev_sun if prev_sun is not sun_obj else None),
                 )
             )
-        elif prev_sun is not None:
-            _release_once(prev_sun, prev_floor, prev_gobo)
+            for df_obj, df_sun in deferred_floor_releases:
+                if df_obj is None or df_obj is floor_obj or df_sun is None:
+                    continue
+                if df_sun is sun_obj:
+                    # Keep sun_obj's managed LL collection alive for the active gobo backing floor_obj;
+                    # revert only df_obj's entry without retiring (rig_id, water_obj).
+                    pair_key = (id(df_sun), id(df_obj))
+                    if pair_key in released_pairs:
+                        continue
+                    released_pairs.add(pair_key)
+                    managed_col = own_mod._get_prop(df_sun, ll_mod.KEY_SUN_MANAGED_LL_COL)
+                    rec_sun = own_mod._get_prop(df_obj, own_mod.KEY_FLOOR_SUN_OBJ)
+                    prev_state = own_mod._get_prop(df_obj, own_mod.KEY_FLOOR_SUN_PREV_STATE)
+                    rec_owner = own_mod._get_prop(df_obj, own_mod.KEY_FLOOR_LL_OWNER_OBJ)
+                    rec_rig = own_mod._get_prop(df_obj, own_mod.KEY_FLOOR_LL_RIG_ID)
+                    if (
+                        managed_col is not None
+                        and rec_sun is df_sun
+                        and prev_state is not None
+                        and rec_owner in (None, water_obj)
+                        and (rec_rig is None or str(rec_rig) == str(rig_id))
+                    ):
+                        cur_state = ll_mod._get_obj_link_state(managed_col, df_obj)
+                        if cur_state == ll_mod._STATE_EXCLUDE:
+                            ll_mod._set_obj_link_state(managed_col, df_obj, str(prev_state))
+                        elif cur_state != str(prev_state):
+                            warnings.append(
+                                f"Preserved manual Light Linking edit for '{df_obj.name}' on sun '{df_sun.name}'."
+                            )
+                        own_mod._del_keys(df_obj, own_mod._FLOOR_LL_KEYS)
+                else:
+                    _release_once(df_sun, df_obj, None)
+        else:
+            for df_obj, df_sun in deferred_floor_releases:
+                _release_once(df_sun, df_obj, prev_gobo)
+            if prev_sun is not None:
+                _release_once(prev_sun, prev_floor, prev_gobo)
 
         water_obj[own_mod.KEY_WATER_FLOOR_OBJ] = floor_obj
         water_obj[own_mod.KEY_WATER_GOBO_OBJ] = gobo_obj
         water_obj[own_mod.KEY_WATER_SUN_OBJ] = sun_obj if effective_mode != "SHADER_PROJECTION" else None
     except Exception:
-        # Transactional rollback: restore snapshots and purge newly created unused managed datablocks.
+        # Transactional rollback: undo newly applied splices FIRST, then restore snapshots and purge unused datablocks.
+        cs_mod.rollback_receiver_splice_journal(
+            splice_journal, rig_id=rig_id, owner_obj=water_obj
+        )
         _restore_obj_state(tx_water_snap)
         _restore_obj_state(tx_floor_snap)
         _restore_obj_state(tx_prev_floor_snap)
@@ -3384,6 +3531,8 @@ def apply_water_caustic_rig(
                         water_mat.name = f"HoY_WaterSplice_{rig_id[:8]}"
         except ReferenceError:
             pass
+    for mat in prev_freed_floor_mats:
+        own_mod._remove_mat_if_unused(mat)
     for mat in prev_freed_recv:
         try:
             if bool(mat.get(own_mod.KEY_MAT_MANAGED)) and mat.users == 0:

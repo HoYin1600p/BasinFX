@@ -604,14 +604,6 @@ def _compute_active_spray_area(
             if is_target_spray:
                 spray_idx = idx
                 break
-        if spray_idx is None and exclude_mod is None:
-            for idx, mod in enumerate(mods):
-                if getattr(mod, "type", "") == "NODES" and own_mod.is_managed_spray_group(
-                    getattr(mod, "node_group", None)
-                ):
-                    spray_idx = idx
-                    break
-
         prefix_mods = mods[:spray_idx] if spray_idx is not None else mods
         tail_mods = mods[spray_idx:] if spray_idx is not None else []
 
@@ -669,11 +661,9 @@ def _compute_active_spray_area(
                         pass
 
         # Hide the spray modifier AND every modifier after it in the stack.
-        any_changed = False
         for mod in tail_mods:
             if getattr(mod, "show_viewport", False):
                 mod.show_viewport = False
-                any_changed = True
         area_vp = _measure_current_area()
 
         # Conservatively evaluate render-enabled prefix if any prefix modifier differs.
@@ -686,7 +676,6 @@ def _compute_active_spray_area(
                 r_vis = bool(getattr(mod, "show_render", False))
                 if bool(getattr(mod, "show_viewport", False)) != r_vis:
                     mod.show_viewport = r_vis
-                    any_changed = True
             area_render = _measure_current_area()
             return max(area_vp, area_render)
         return area_vp

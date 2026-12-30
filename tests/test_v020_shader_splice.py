@@ -1737,6 +1737,399 @@ with tempfile.TemporaryDirectory() as td:
     assert rnd_refused, "Render-only upstream Array was not caught conservatively!"
     results["r3_spray_prefix_and_render_flags_ok"] = True
 
+    # === 9. Round 4 surgical regression tests ===
+
+    # 9a. replace -> splice -> replace on unlinked red floor (0.9, 0.1, 0.05) keeps (0.9, 0.1, 0.05).
+    scene = reset_scene()
+    w_r4a = make_plane("WaterR4A", size=4.0, loc=(0, 0, 0.0))
+    f_r4a = make_plane("FloorR4A", size=4.0, loc=(0, 0, -1.5))
+    red_mat = bpy.data.materials.new("RedFloorR4A")
+    red_nt = sn._ensure_node_tree(red_mat)
+    red_bsdf = next(n for n in red_nt.nodes if n.type == "BSDF_PRINCIPLED")
+    red_bsdf.inputs["Base Color"].default_value = (0.9, 0.1, 0.05, 1.0)
+    f_r4a.data.materials.append(red_mat)
+    sun_r4a_d = bpy.data.lights.new("SunR4A", type="SUN")
+    sun_r4a_d.energy = 3.0
+    sun_r4a = bpy.data.objects.new("SunR4A", sun_r4a_d)
+    sun_r4a.rotation_euler = (math.radians(30.0), 0.0, 0.0)
+    scene.collection.objects.link(sun_r4a)
+    # 1) replace
+    sn.apply_water_caustic_rig(
+        scene, w_r4a, f_r4a,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_r4a, projection_mode="SHADER_PROJECTION",
+        splice_into_existing_material=False, apply_h3_cycles_preset=False,
+    )
+    # 2) splice
+    sn.apply_water_caustic_rig(
+        scene, w_r4a, f_r4a,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_r4a, projection_mode="SHADER_PROJECTION",
+        splice_into_existing_material=True, apply_h3_cycles_preset=False,
+    )
+    assert any(bool(n.get("hoy_water_caustic_splice")) for n in red_mat.node_tree.nodes)
+    # 3) replace again (while red_mat is still spliced during Phase 1!)
+    r_r4a_3 = sn.apply_water_caustic_rig(
+        scene, w_r4a, f_r4a,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_r4a, projection_mode="SHADER_PROJECTION",
+        splice_into_existing_material=False, apply_h3_cycles_preset=False,
+    )
+    fm_r4a = r_r4a_3["floor_mat"]
+    rgb_nodes_r4a = [n for n in fm_r4a.node_tree.nodes if n.type == "RGB"]
+    assert rgb_nodes_r4a, "Expected ShaderNodeRGB for floor base color in HoY_FloorMat_*"
+    bc_r4a = tuple(float(v) for v in rgb_nodes_r4a[0].outputs[0].default_value[:3])
+    assert abs(bc_r4a[0] - 0.9) < 1e-3 and abs(bc_r4a[1] - 0.1) < 1e-3 and abs(bc_r4a[2] - 0.05) < 1e-3, \
+        f"Unlinked red floor color lost across replace->splice->replace: {bc_r4a}"
+    own.detach_rig(w_r4a, scene=scene)
+    results["r4_replace_splice_replace_color_ok"] = True
+
+    # 9b. Fail apply leaving replace mode (GOBO_PLUS_ABSORPTION -> SHADER_PROJECTION splice)
+    # keeps HoY_FloorMat_* + sun exclusion intact.
+    scene = reset_scene()
+    w_r4b = make_plane("WaterR4B", size=4.0, loc=(0, 0, 0.0))
+    f_r4b = make_plane("FloorR4B", size=4.0, loc=(0, 0, -1.5))
+    fb_mat = bpy.data.materials.new("FloorOrigR4B")
+    sn._ensure_node_tree(fb_mat)
+    f_r4b.data.materials.append(fb_mat)
+    sun_r4b_d = bpy.data.lights.new("SunR4B", type="SUN")
+    sun_r4b_d.energy = 3.0
+    sun_r4b = bpy.data.objects.new("SunR4B", sun_r4b_d)
+    sun_r4b.rotation_euler = (math.radians(30.0), 0.0, 0.0)
+    scene.collection.objects.link(sun_r4b)
+    r_r4b = sn.apply_water_caustic_rig(
+        scene, w_r4b, f_r4b,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_r4b, projection_mode="GOBO_PLUS_ABSORPTION",
+        splice_into_existing_material=False, apply_h3_cycles_preset=False,
+    )
+    orig_fm_r4b = r_r4b["floor_mat"]
+    assert orig_fm_r4b is not None and f_r4b.material_slots[0].material is orig_fm_r4b
+    assert sun_r4b.light_linking.receiver_collection is not None
+    orig_apply_sp = cs.apply_receiver_splices
+    def _boom_splice(*args, **kwargs):
+        raise RuntimeError("injected Phase 2.5 splice failure")
+    cs.apply_receiver_splices = _boom_splice
+    r4b_failed = False
+    try:
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_r4b, f_r4b,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+                sun_obj=sun_r4b, projection_mode="SHADER_PROJECTION",
+                splice_into_existing_material=True, apply_h3_cycles_preset=False,
+            )
+        except RuntimeError:
+            r4b_failed = True
+    finally:
+        cs.apply_receiver_splices = orig_apply_sp
+    assert r4b_failed
+    assert own._is_valid_datablock(orig_fm_r4b), "HoY_FloorMat_* was prematurely deleted on rollback!"
+    assert f_r4b.material_slots[0].material is orig_fm_r4b, "Floor material slot was not restored to HoY_FloorMat_*!"
+    assert f_r4b.get(own.KEY_FLOOR_SUN_OBJ) is sun_r4b, "Floor sun LL pointer lost on rollback!"
+    sun_rc_b = sun_r4b.light_linking.receiver_collection
+    assert sun_rc_b is not None
+    f_idx_b = next(i for i, o in enumerate(sun_rc_b.objects) if o is f_r4b)
+    assert str(sun_rc_b.collection_objects[f_idx_b].light_linking.link_state) == "EXCLUDE", \
+        "Sun Light Linking exclusion was prematurely released on rollback!"
+    own.detach_rig(w_r4b, scene=scene)
+    results["r4_fail_leave_replace_keeps_floor_and_sun_ok"] = True
+
+    # 9c. Late Phase 3 failure (reassign_rig_sun raises) on first apply leaves zero splices,
+    # isolated copies, or HoY_CausticSplice_* node groups.
+    scene = reset_scene()
+    w_r4c = make_plane("WaterR4C", size=4.0, loc=(0, 0, 0.0))
+    f_r4c = make_plane("FloorR4C", size=4.0, loc=(0, 0, -1.5))
+    ext_r4c = make_plane("OutsideR4C", size=2.0, loc=(10, 0, -1.5))
+    shared_r4c = bpy.data.materials.new("SharedR4C")
+    sn._ensure_node_tree(shared_r4c)
+    f_r4c.data.materials.append(shared_r4c)
+    ext_r4c.data.materials.append(shared_r4c)
+    in_place_r4c = bpy.data.materials.new("ExplicitR4C")
+    sn._ensure_node_tree(in_place_r4c)
+    sun_r4c_d = bpy.data.lights.new("SunR4C", type="SUN")
+    sun_r4c_d.energy = 3.0
+    sun_r4c = bpy.data.objects.new("SunR4C", sun_r4c_d)
+    sun_r4c.rotation_euler = (math.radians(30.0), 0.0, 0.0)
+    scene.collection.objects.link(sun_r4c)
+    orig_reassign = ls.reassign_rig_sun
+    def _boom_reassign(*args, **kwargs):
+        raise RuntimeError("injected Phase 3 reassign failure")
+    ls.reassign_rig_sun = _boom_reassign
+    r4c_failed = False
+    try:
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_r4c, f_r4c,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+                sun_obj=sun_r4c, projection_mode="GOBO_PLUS_ABSORPTION",
+                splice_into_existing_material=True, target_materials=[in_place_r4c],
+                apply_h3_cycles_preset=False,
+            )
+        except RuntimeError:
+            r4c_failed = True
+    finally:
+        ls.reassign_rig_sun = orig_reassign
+    assert r4c_failed
+    assert not any(bool(n.get("hoy_water_caustic_splice")) for n in in_place_r4c.node_tree.nodes), \
+        "In-place splice node survived Phase 3 failure on first apply!"
+    assert not any(bool(n.get("hoy_water_caustic_splice")) for n in shared_r4c.node_tree.nodes), \
+        "Shared material splice node survived Phase 3 failure!"
+    assert f_r4c.material_slots[0].material is shared_r4c and f_r4c.material_slots[0].link == "DATA", \
+        "Floor isolated copy was not rolled back on Phase 3 failure!"
+    assert own.KEY_RECV_SLOT_COUNT not in f_r4c, "Floor recv slot metadata leaked after Phase 3 failure!"
+    assert not [m for m in bpy.data.materials if bool(m.get(own.KEY_MAT_ISOLATED_COPY))], \
+        "Isolated copy material leaked after Phase 3 failure!"
+    assert not [
+        ng for ng in bpy.data.node_groups
+        if bool(ng.get("hoy_water_managed_ng")) and ng.get("hoy_water_group_kind") == "caustic_splice"
+    ], "HoY_CausticSplice_* node group leaked after Phase 3 failure!"
+    results["r4_phase3_fail_first_apply_clean_ok"] = True
+
+    # 9d. Multi-slot shared DATA mesh rollback preserves untouched slot 1 on other mesh user.
+    scene = reset_scene()
+    w_r4d = make_plane("WaterR4D", size=4.0, loc=(0, 0, 0.0))
+    f_r4d_a = make_plane("FloorR4D_A", size=4.0, loc=(0, 0, -1.5))
+    f_r4d_b = bpy.data.objects.new("FloorR4D_B", f_r4d_a.data)
+    f_r4d_b.location = (6, 0, -1.5)
+    scene.collection.objects.link(f_r4d_b)
+    mat_s0 = bpy.data.materials.new("SharedSlot0")
+    mat_s1 = bpy.data.materials.new("SharedSlot1")
+    sn._ensure_node_tree(mat_s0)
+    sn._ensure_node_tree(mat_s1)
+    f_r4d_a.data.materials.append(mat_s0)
+    f_r4d_a.data.materials.append(mat_s1)
+    f_r4d_a.active_material_index = 0
+    assert f_r4d_a.data.users == 2
+    orig_reassign = ls.reassign_rig_sun
+    def _boom_r4d(*args, **kwargs):
+        raise RuntimeError("injected rollback trigger")
+    ls.reassign_rig_sun = _boom_r4d
+    r4d_failed = False
+    try:
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_r4d, f_r4d_a,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+                projection_mode="SHADER_PROJECTION",
+                splice_into_existing_material=False, apply_h3_cycles_preset=False,
+            )
+        except RuntimeError:
+            r4d_failed = True
+    finally:
+        ls.reassign_rig_sun = orig_reassign
+    # Also trigger failure via GOBO_PLUS_ABSORPTION with a sun so reassign_rig_sun definitely fires.
+    if not r4d_failed:
+        sun_r4d_d = bpy.data.lights.new("SunR4D", type="SUN")
+        sun_r4d = bpy.data.objects.new("SunR4D", sun_r4d_d)
+        sun_r4d.rotation_euler = (math.radians(30.0), 0.0, 0.0)
+        scene.collection.objects.link(sun_r4d)
+        ls.reassign_rig_sun = _boom_r4d
+        try:
+            try:
+                sn.apply_water_caustic_rig(
+                    scene, w_r4d, f_r4d_a,
+                    height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                    start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+                    sun_obj=sun_r4d, projection_mode="GOBO_PLUS_ABSORPTION",
+                    splice_into_existing_material=False, apply_h3_cycles_preset=False,
+                )
+            except RuntimeError:
+                r4d_failed = True
+        finally:
+            ls.reassign_rig_sun = orig_reassign
+    assert r4d_failed
+    assert f_r4d_a.data.materials[0] is mat_s0, "Shared DATA slot 0 was cleared during rollback!"
+    assert f_r4d_a.data.materials[1] is mat_s1, "Shared DATA slot 1 was cleared during rollback!"
+    assert f_r4d_b.material_slots[0].material is mat_s0, "Other mesh user slot 0 lost!"
+    assert f_r4d_b.material_slots[1].material is mat_s1, "Other mesh user slot 1 lost!"
+    results["r4_shared_data_multislot_rollback_ok"] = True
+
+    # 9e. Missing-UID disabled spray + downstream 20x Array refuses 800,000 > 500,000.
+    scene = reset_scene()
+    w_r4e = make_plane("WaterR4E", size=20.0, loc=(0, 0, 0.0))  # 400 m^2
+    fm_img_r4e = sn.load_or_refresh_exr_sequence("test_foam_r4e", fr3, start_frame=1, num_frames=2, is_loop=True, kind="foam")
+    sp_r4e = gn.build_gn_spray_rig(w_r4e, foam_img=fm_img_r4e, cx=0.0, cy=0.0, domain_size_m=40.0, spray_density=2400.0)
+    sp_r4e.show_viewport = False
+    sp_r4e.show_render = False
+    arr_r4e = w_r4e.modifiers.new("ArrayAfterSpray", type="ARRAY")
+    arr_r4e.count = 20  # 400 * 20 = 8000 m^2 -> 8000 * 2400 / 24 = 800,000 > 500,000!
+    r4e_refused = False
+    try:
+        gn.validate_spray_budget(w_r4e, cx=0.0, cy=0.0, spray_density=2400.0, exclude_mod=None)
+    except ValueError as exc:
+        r4e_refused = "budget exceeded" in str(exc).lower()
+    assert r4e_refused, "Missing-UID disabled spray with downstream 20x Array was NOT refused!"
+    results["r4_spray_missing_uid_array_refused_ok"] = True
+
+    # 9f. NIGHT sun switch (3.0 -> 9.0) -> DAY gets ~286.45 energy; failed gobo rebuild leaves
+    # shader controls unchanged (0.75, not 0.25); failed reassign_rig_sun after old release restores old sun linking.
+    scene = reset_scene()
+    w_r4f = make_plane("WaterR4F", size=4.0, loc=(0, 0, 0.0))
+    f_r4f = make_plane("FloorR4F", size=4.0, loc=(0, 0, -1.5))
+    sun_3_d = bpy.data.lights.new("SunR4F_3", type="SUN")
+    sun_3_d.energy = 3.0
+    sun_3 = bpy.data.objects.new("SunR4F_3", sun_3_d)
+    sun_3.rotation_euler = (math.radians(35.0), 0.0, math.radians(20.0))
+    scene.collection.objects.link(sun_3)
+    sun_9_d = bpy.data.lights.new("SunR4F_9", type="SUN")
+    sun_9_d.energy = 9.0
+    sun_9 = bpy.data.objects.new("SunR4F_9", sun_9_d)
+    sun_9.rotation_euler = (math.radians(35.0), 0.0, math.radians(20.0))
+    scene.collection.objects.link(sun_9)
+    r_r4f = sn.apply_water_caustic_rig(
+        scene, w_r4f, f_r4f,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=sun_3, projection_mode="GOBO_PLUS_ABSORPTION",
+        apply_h3_cycles_preset=False,
+    )
+    gb_r4f = r_r4f["gobo_obj"]
+    e_r4f_3 = float(gb_r4f.data.energy)
+    # Switch sun 3.0 -> 9.0 during NIGHT, then transition to DAY.
+    sn.sync_caustic_lighting_controls(scene, preset="NIGHT", water_obj=w_r4f, sun_obj=sun_9)
+    assert float(gb_r4f.data.energy) == 0.0
+    assert bool(gb_r4f.get(ls.KEY_GOBO_PENDING_REBUILD, False))
+    sn.sync_caustic_lighting_controls(scene, preset="DAY", water_obj=w_r4f, sun_obj=sun_9)
+    e_r4f_9 = float(gb_r4f.data.energy)
+    assert abs(e_r4f_9 / max(e_r4f_3, 1e-6) - 3.0) < 1e-3, f"NIGHT sun switch energy mismatch: {e_r4f_3} -> {e_r4f_9}"
+    assert abs(e_r4f_9 - 286.45) < 5.0, f"Expected ~286.45 energy for 9.0 sun, got {e_r4f_9}"
+    assert ls.KEY_GOBO_PENDING_REBUILD not in gb_r4f
+
+    # Failed gobo rebuild leaves shader controls unchanged (0.75, not 0.25) AND updated_rigs == 0.
+    sp_ng_r4f = bpy.data.node_groups.new("HoY_TestCtrlSplice", "ShaderNodeTree")
+    sp_ng_r4f["hoy_water_managed_ng"] = True
+    sp_ng_r4f["hoy_water_group_kind"] = "caustic_splice"
+    sp_ng_r4f[own.KEY_WATER_RIG_ID] = r_r4f["rig_id"]
+    sp_ng_r4f["hoy_water_owner_obj"] = w_r4f
+    sp_ng_r4f["hoy_water_shader_projection_enabled"] = True
+    cs_ctrl = sp_ng_r4f.nodes.new("ShaderNodeValue")
+    cs_ctrl.name = sn.NODE_WATER_CAUSTIC_STRENGTH
+    cs_ctrl.outputs[0].default_value = 0.75
+    tex1_r4f = gb_r4f.data.node_tree.nodes.get("HoY_GoboCausticsSeq1")
+    saved_img_r4f = tex1_r4f.image
+    tex1_r4f.image = None
+    res_fail_ctrl = sn.sync_caustic_lighting_controls(
+        scene, preset="DAY", water_obj=w_r4f, sun_dir=(-0.55, 0.25, -0.79), day_strength=0.25
+    )
+    assert res_fail_ctrl["updated_rigs"] == 0, f"Failed rebuild counted updated_rigs: {res_fail_ctrl}"
+    assert abs(float(cs_ctrl.outputs[0].default_value) - 0.75) < 1e-6, \
+        f"Shader control mutated on failed gobo rebuild: {cs_ctrl.outputs[0].default_value}"
+    tex1_r4f.image = saved_img_r4f
+    bpy.data.node_groups.remove(sp_ng_r4f)
+
+    # Failed reassign_rig_sun after old sun release restores old sun Light Linking completely.
+    sun_9_rc_before = sun_9.light_linking.receiver_collection
+    assert sun_9_rc_before is not None
+    orig_attach_sun = ls.own_mod.ll_mod.attach_sun_floor_exclusion
+    def _boom_attach_sun(*args, **kwargs):
+        raise RuntimeError("injected attach_sun_floor_exclusion failure")
+    ls.own_mod.ll_mod.attach_sun_floor_exclusion = _boom_attach_sun
+    reassign_failed = False
+    try:
+        try:
+            ls.reassign_rig_sun(w_r4f, gb_r4f, f_r4f, r_r4f["rig_id"], sun_3, old_sun_obj=sun_9)
+        except RuntimeError:
+            reassign_failed = True
+    finally:
+        ls.own_mod.ll_mod.attach_sun_floor_exclusion = orig_attach_sun
+    assert reassign_failed
+    sun_9_rc_after = sun_9.light_linking.receiver_collection
+    assert sun_9_rc_after is not None, "Old sun receiver_collection was cleared on failed reassign!"
+    assert sun_9.get(ls.own_mod.ll_mod.KEY_SUN_MANAGED_LL_COL) is sun_9_rc_after
+    f_idx_9 = next((i for i, o in enumerate(sun_9_rc_after.objects) if o is f_r4f), None)
+    assert f_idx_9 is not None, "Old sun lost floor object entry on failed reassign!"
+    assert str(sun_9_rc_after.collection_objects[f_idx_9].light_linking.link_state) == "EXCLUDE"
+    assert f_r4f.get(own.KEY_FLOOR_SUN_OBJ) is sun_9
+    assert gb_r4f.get(own.KEY_GOBO_SUN_OBJ) is sun_9
+    assert w_r4f.get(own.KEY_WATER_SUN_OBJ) is sun_9
+    own.detach_rig(w_r4f, scene=scene)
+    results["r4_night_sun_switch_and_atomic_sync_ok"] = True
+
+    # 9g. Replacement-to-replacement slot switch uses consistent slot (KEY_FLOOR_ORIG_SLOT_IDX)
+    # for extraction & binding even when active_material_index changes. Also check empty-slot guard.
+    scene = reset_scene()
+    w_r4g = make_plane("WaterR4G", size=4.0, loc=(0, 0, 0.0))
+    f_r4g = make_plane("FloorR4G", size=4.0, loc=(0, 0, -1.5))
+    slot0_green = bpy.data.materials.new("Slot0Green")
+    s0_nt = sn._ensure_node_tree(slot0_green)
+    next(n for n in s0_nt.nodes if n.type == "BSDF_PRINCIPLED").inputs["Base Color"].default_value = (0.1, 0.85, 0.2, 1.0)
+    slot1_blue = bpy.data.materials.new("Slot1Blue")
+    s1_nt = sn._ensure_node_tree(slot1_blue)
+    next(n for n in s1_nt.nodes if n.type == "BSDF_PRINCIPLED").inputs["Base Color"].default_value = (0.05, 0.1, 0.95, 1.0)
+    f_r4g.data.materials.append(slot0_green)
+    f_r4g.data.materials.append(slot1_blue)
+    f_r4g.active_material_index = 0
+    sn.apply_water_caustic_rig(
+        scene, w_r4g, f_r4g,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        projection_mode="SHADER_PROJECTION",
+        splice_into_existing_material=False, apply_h3_cycles_preset=False,
+    )
+    # Change active_material_index to slot 1 (blue), re-apply replace -> must extract & bind slot 0 (green)!
+    f_r4g.active_material_index = 1
+    r_r4g_2 = sn.apply_water_caustic_rig(
+        scene, w_r4g, f_r4g,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        projection_mode="SHADER_PROJECTION",
+        splice_into_existing_material=False, apply_h3_cycles_preset=False,
+    )
+    assert f_r4g.material_slots[0].material is r_r4g_2["floor_mat"]
+    assert f_r4g.material_slots[1].material is slot1_blue
+    fm_r4g = r_r4g_2["floor_mat"]
+    rgb_nodes_r4g = [n for n in fm_r4g.node_tree.nodes if n.type == "RGB"]
+    assert rgb_nodes_r4g, "Expected ShaderNodeRGB for floor base color in HoY_FloorMat_*"
+    bc_r4g = tuple(float(v) for v in rgb_nodes_r4g[0].outputs[0].default_value[:3])
+    assert abs(bc_r4g[0] - 0.1) < 1e-3 and abs(bc_r4g[1] - 0.85) < 1e-3 and abs(bc_r4g[2] - 0.2) < 1e-3, \
+        f"Slot mismatch on replace->replace: expected slot 0 green, got {bc_r4g}"
+    own.detach_rig(w_r4g, scene=scene)
+
+    # Empty-slot guard in _resolve_slot_original_material
+    f_emp = make_plane("FloorEmptyGuard", size=4.0, loc=(0, 0, -1.5))
+    w_emp = make_plane("WaterEmptyGuard", size=4.0, loc=(0, 0, 0.0))
+    r_emp = sn.apply_water_caustic_rig(
+        scene, w_emp, f_emp,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        projection_mode="SHADER_PROJECTION",
+        splice_into_existing_material=False, apply_h3_cycles_preset=False,
+    )
+    assert f_emp.get(own.KEY_FLOOR_ORIG_SLOT_WAS_EMPTY) is True
+    assert cs._resolve_slot_original_material(f_emp, 0, r_emp["floor_mat"], r_emp["rig_id"]) is None, \
+        "_resolve_slot_original_material fell through to HoY_FloorMat_* on originally empty slot!"
+    own.detach_rig(w_emp, scene=scene)
+    results["r4_replace_to_replace_slot_consistency_ok"] = True
+
+    # 9h. Explicit orphaned isolated target_materials entry rejected cleanly with ValueError (no ReferenceError).
+    scene = reset_scene()
+    w_r4h = make_plane("WaterR4H", size=4.0, loc=(0, 0, 0.0))
+    orphan_iso = bpy.data.materials.new("OrphanIso_HoYCaustic_deadbeef")
+    orphan_iso[own.KEY_MAT_MANAGED] = True
+    orphan_iso[own.KEY_MAT_ISOLATED_COPY] = True
+    assert orphan_iso.users == 0
+    r4h_val_err = False
+    try:
+        sn.apply_water_caustic_rig(
+            scene, w_r4h, None,
+            height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+            start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+            projection_mode="SHADER_PROJECTION",
+            target_materials=[orphan_iso], apply_h3_cycles_preset=False,
+        )
+    except ValueError as exc:
+        r4h_val_err = "target_materials" in str(exc)
+    assert r4h_val_err, "Explicit orphaned isolated target_materials entry did not raise ValueError!"
+    results["r4_explicit_orphan_target_mat_rejected_ok"] = True
+
 # Ensure zero use_nodes deprecation warnings!
 use_nodes_warns = [w for w in captured_warnings if "use_nodes" in w]
 assert not use_nodes_warns, f"Unexpected use_nodes warnings: {use_nodes_warns}"

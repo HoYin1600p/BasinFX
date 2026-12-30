@@ -1745,6 +1745,10 @@ def _resolve_slot_original_material(obj, slot_idx: int, mat, rig_id: str):
         and str(own_mod._get_prop(obj, own_mod.KEY_FLOOR_RIG_ID, "")) == str(rig_id)
         and int(slot_idx) == int(own_mod._get_prop(obj, own_mod.KEY_FLOOR_ORIG_SLOT_IDX, -1))
     ):
+        if bool(own_mod._get_prop(obj, own_mod.KEY_FLOOR_ORIG_SLOT_WAS_EMPTY, False)):
+            f_managed = own_mod._get_prop(obj, own_mod.KEY_FLOOR_MANAGED_MAT)
+            if mat is None or mat is f_managed:
+                return None
         f_orig = own_mod._get_prop(obj, own_mod.KEY_FLOOR_ORIG_MAT)
         if f_orig is not None and own_mod._is_valid_datablock(f_orig):
             return f_orig
@@ -1815,7 +1819,13 @@ def _plan_receiver_assignments(
     seen_explicit: set = set()
     if target_materials:
         for m in target_materials:
-            if m is None or m in seen_explicit:
+            if m is None:
+                continue
+            if not own_mod._is_valid_datablock(m):
+                raise ValueError(
+                    "target_materials contains an invalid or removed material reference."
+                )
+            if m in seen_explicit:
                 continue
             seen_explicit.add(m)
             if m in water_mats:
@@ -2120,6 +2130,31 @@ def _restore_single_slot_copy(obj, slot_idx: int, copied_mat, rig_id: str, owner
             pass
 
 
+def rollback_receiver_splice_journal(
+    journal: dict | None,
+    *,
+    rig_id: str,
+    owner_obj,
+) -> None:
+    """Undo newly applied receiver splices and isolated copies recorded in journal."""
+    if not journal:
+        return
+    for mat in reversed(journal.get("modified_mats", ())):
+        try:
+            if own_mod._is_valid_datablock(mat):
+                unsplice_caustics_from_material(
+                    mat, rig_id=rig_id, owner_obj=owner_obj, check_owner=True
+                )
+        except Exception:  # noqa: BLE001
+            pass
+    for obj, s_idx, copied in reversed(journal.get("created_copies", ())):
+        try:
+            if own_mod._is_valid_datablock(obj):
+                _restore_single_slot_copy(obj, s_idx, copied, rig_id, owner_obj)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def apply_receiver_splices(
     *,
     water_obj,
@@ -2133,6 +2168,7 @@ def apply_receiver_splices(
     splice_ng_absorb,
     assignments=None,
     plan_warnings=None,
+    journal_out: dict | None = None,
 ) -> tuple[int, list[str]]:
     """Run read-only preflight (or reuse precomputed plan), then splice with rollback on error."""
     if assignments is None:
@@ -2211,4 +2247,7 @@ def apply_receiver_splices(
                 pass
         raise
 
+    if journal_out is not None:
+        journal_out["modified_mats"] = list(modified_mats)
+        journal_out["created_copies"] = list(created_copies)
     return spliced_count, warnings

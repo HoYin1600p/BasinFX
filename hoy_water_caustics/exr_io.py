@@ -1942,8 +1942,7 @@ class RelightSession:
                 return True
 
             if self._state == "COMMIT":
-                if not self._in_place:
-                    self._revalidate_source_manifest()
+                self._revalidate_source_manifest()
                 prev_warn_count = len(self._tx.warnings)
                 self._tx.commit(self._expected_exr_names)
                 if len(self._tx.warnings) > prev_warn_count:
