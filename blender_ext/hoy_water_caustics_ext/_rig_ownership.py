@@ -974,9 +974,8 @@ def has_orphaned_rigs() -> bool:
             for ri in range(rec_cnt):
                 if not is_obj_live(_get_prop(obj, f"hoy_water_recv_s{ri}_owner_obj")):
                     return True
-        elif KEY_RECV_RIG_ID in obj:
-            if not is_obj_live(_get_prop(obj, KEY_RECV_OWNER_OBJ)):
-                return True
+        elif KEY_RECV_RIG_ID in obj and not is_obj_live(_get_prop(obj, KEY_RECV_OWNER_OBJ)):
+            return True
     for mat in bpy.data.materials:
         if _get_prop(mat, KEY_MAT_SPLICE_RIG_ID) and not is_obj_live(
             _get_prop(mat, KEY_MAT_SPLICE_OWNER)

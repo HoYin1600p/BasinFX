@@ -1833,7 +1833,8 @@ class RelightSession:
                 return True
 
             if self._state == "WRITE":
-                assert self._cur_height is not None and self._cur_optics is not None
+                if self._cur_height is None or self._cur_optics is None:
+                    raise RuntimeError("Relight WRITE entered without prepared height/optics buffers.")
                 frame_num = self._config.start_frame + self._frame_offset
                 stage_dir = self._tx.stage_dir
                 gen_id = self._tx.generation_id

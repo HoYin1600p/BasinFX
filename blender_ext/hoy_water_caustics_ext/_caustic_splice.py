@@ -398,8 +398,8 @@ def _get_cycles_output_node(nt):
             out = getter("CYCLES")
             if out is not None:
                 return out
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("get_output_node('CYCLES') failed: %s", exc)
     out = next(
         (n for n in nt.nodes if getattr(n, "type", "") == "OUTPUT_MATERIAL" and getattr(n, "is_active_output", False)),
         None,
@@ -1377,9 +1377,7 @@ def _is_canonical_clean_water_source(mat, water_obj) -> bool:
         return False
     if bool(mat.get("hoy_water_water_splice")):
         return False
-    if mat.name.endswith("_ImpactCopy"):
-        return False
-    return True
+    return not mat.name.endswith("_ImpactCopy")
 
 
 def resolve_canonical_water_source_material(water_obj):
@@ -2036,8 +2034,8 @@ def _isolate_object_slot_copy(obj, slot_idx: int, orig_mat, rig_id: str, owner_o
         try:
             slot.link = prev_link
             slot.material = prev_mat
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("Failed restoring slot link/material during isolation rollback: %s", exc)
         for k in (
             f"{p}idx",
             f"{p}link",
@@ -2167,14 +2165,14 @@ def rollback_receiver_splice_journal(
                 unsplice_caustics_from_material(
                     mat, rig_id=rig_id, owner_obj=owner_obj, check_owner=True
                 )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("Failed unsplicing material during journal rollback: %s", exc)
     for obj, s_idx, copied in reversed(journal.get("created_copies", ())):
         try:
             if own_mod._is_valid_datablock(obj):
                 _restore_single_slot_copy(obj, s_idx, copied, rig_id, owner_obj)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("Failed restoring isolated slot copy during journal rollback: %s", exc)
 
 
 def apply_receiver_splices(
