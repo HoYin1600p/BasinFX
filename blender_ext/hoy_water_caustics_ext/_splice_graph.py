@@ -1022,21 +1022,19 @@ def build_spliced_water_material(
     transparent = nt.nodes.new("ShaderNodeBsdfTransparent")
     transparent.location = (820, -180)
     transparent.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-    lp = nt.nodes.new("ShaderNodeLightPath")
-    lp.location = (440, 380)
-    bypass_val = nt.nodes.new("ShaderNodeValue")
-    bypass_val.name = sn.NODE_SHADOW_BYPASS
-    bypass_val.label = "Shadow Bypass Enable"
-    bypass_val.location = (440, 240)
-    bypass_val.outputs[0].default_value = float(shadow_bypass_enable)
-    shadow_mul = sn._new_math(nt, "MULTIPLY", location=(620, 300))
-    nt.links.new(lp.outputs["Is Shadow Ray"], shadow_mul.inputs[0])
-    nt.links.new(bypass_val.outputs[0], shadow_mul.inputs[1])
-    shadow_mul_sock = shadow_mul.outputs["Value"]
+    from ._water_materials import _build_shadow_bypass_nodes, _build_water_foam_coat
+
+    shadow_mul_sock, fac_max_sock = _build_shadow_bypass_nodes(
+        nt,
+        sn,
+        shadow_bypass_enable=shadow_bypass_enable,
+        lp_loc=(440, 380),
+        val_loc=(440, 240),
+        mul_loc=(620, 300),
+        max_loc=(820, 320),
+    )
 
     if foam_img is not None:
-        from ._water_materials import _build_water_foam_coat
-
         _foam_bsdf, cur_surf_sock = _build_water_foam_coat(
             nt, sn, comb_uv, w_spatial_sock, cur_surf_sock, transparent, shadow_mul_sock,
             foam_img=foam_img, ext=ext, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop,
@@ -1045,13 +1043,9 @@ def build_spliced_water_material(
             nmap_sock=nmap_sock, loc_offset=(80.0, -540.0), mix_location=(980.0, -40.0),
         )
 
-    fac_max = sn._new_math(nt, "MAXIMUM", location=(820, 320), clamp=True)
-    nt.links.new(shadow_mul_sock, fac_max.inputs[0])
-    nt.links.new(lp.outputs["Is Diffuse Ray"], fac_max.inputs[1])
-
     mix_sh = nt.nodes.new("ShaderNodeMixShader")
     mix_sh.location = (1140, 80)
-    nt.links.new(fac_max.outputs["Value"], mix_sh.inputs["Fac"])
+    nt.links.new(fac_max_sock, mix_sh.inputs["Fac"])
     nt.links.new(cur_surf_sock, mix_sh.inputs[1])
     nt.links.new(transparent.outputs["BSDF"], mix_sh.inputs[2])
     nt.links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])

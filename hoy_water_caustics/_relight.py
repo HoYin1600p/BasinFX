@@ -24,7 +24,6 @@ from ._manifest import (
     FOAM_PATTERN,
     HEIGHT_PATTERN,
     SURFACE_HEIGHT_FILENAME,
-    build_frame_stats_entry,
     derive_canonical_sequence_files,
     reconstruct_loop_diagnostics,
     validate_existing_manifest,
@@ -439,7 +438,6 @@ class RelightSession(BaseSequenceSession):
     def _complete_frame(self, frame_num: int, frame_offset: int) -> None:
         if self._cur_height is None or self._cur_optics is None:
             raise RuntimeError("RelightSession frame state missing height or optics output.")
-        h_rms = float(np.sqrt(np.mean(np.square(self._cur_height.astype(np.float64)))))
         foam_stats: dict[str, float] | None = None
         if self._keep_foam:
             src_f = self._src_frame_stats[frame_offset]
@@ -455,13 +453,7 @@ class RelightSession(BaseSequenceSession):
                     "splash_max": float(src_f.get("foam_splash_max", float(np.max(self._cur_foam[..., 2])))),
                     "mean_foam": float(src_f.get("foam_mean", float(np.mean(self._cur_foam, dtype=np.float64)))),
                 }
-        self._frame_stats.append(
-            build_frame_stats_entry(
-                frame_num, h_rms, self._cur_optics,
-                foam_stats=foam_stats,
-                include_soft_knee=(self._config.caustics_max_peak is not None),
-            )
-        )
+        self._record_frame_stats(frame_num, self._cur_height, foam_stats=foam_stats)
         self._cur_height = self._cur_foam = self._cur_optics = None
         self._write_idx = 0
         self._frame_offset = frame_offset + 1
@@ -594,8 +586,7 @@ class RelightSession(BaseSequenceSession):
         if self._closed:
             return
         try:
-            if self._tx_entered:
-                self._tx.close()
+            self._close_tx_common()
         finally:
             if self._src_lock_fh is not None:
                 try:
@@ -626,8 +617,6 @@ def relight_sequence_from_dir(
         overwrite=overwrite, allow_in_place=allow_in_place,
         bathymetry_path=bathymetry_path, include_foam=include_foam,
     )
-    try:
-        return session.run_all(progress_cb=progress_cb, cancel_check=cancel_check)
-    finally:
-        if warnings_out is not None:
-            warnings_out.extend(session.warnings)
+    return session._run_with_warnings(
+        progress_cb=progress_cb, cancel_check=cancel_check, warnings_out=warnings_out
+    )

@@ -22,6 +22,7 @@ from ._manifest import (
     HEIGHT_PATTERN,
     NORMAL_PATTERN,
     SURFACE_HEIGHT_FILENAME,
+    build_frame_stats_entry,
     build_manifest,
     write_json_atomic,
 )
@@ -495,6 +496,41 @@ class BaseSequenceSession:
         self._state = "COMPLETE"
         self._stage_label = "Complete"
         self._completed_units = self._total_units
+
+    def _record_frame_stats(
+        self,
+        frame_num: int,
+        height_arr: np.ndarray,
+        *,
+        foam_stats: dict[str, float] | None = None,
+    ) -> None:
+        if self._cur_optics is None:
+            raise RuntimeError(f"{self._session_label} optics output missing when recording frame stats.")
+        h_rms = float(np.sqrt(np.mean(np.square(height_arr.astype(np.float64)))))
+        self._frame_stats.append(
+            build_frame_stats_entry(
+                frame_num, h_rms, self._cur_optics,
+                foam_stats=foam_stats,
+                include_soft_knee=(self._config.caustics_max_peak is not None),
+            )
+        )
+
+    def _run_with_warnings(
+        self,
+        *,
+        progress_cb: Callable[[int, int], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        warnings_out: list[str] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self.run_all(progress_cb=progress_cb, cancel_check=cancel_check)
+        finally:
+            if warnings_out is not None:
+                warnings_out.extend(self.warnings)
+
+    def _close_tx_common(self) -> None:
+        if self._tx_entered:
+            self._tx.close()
 
     def _dispatch_state_from_map(
         self,

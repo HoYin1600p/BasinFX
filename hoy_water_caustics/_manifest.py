@@ -1,28 +1,64 @@
-"""Strict RFC-8259 JSON utilities and versioned manifest handling."""
+"""Versioned bake manifest construction and strict validation."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import os
 import re
-import stat
-import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
+from ._strict_json import (
+    _clean_float,
+    _clean_opt_float,
+    _is_strict_int,
+    _no_duplicate_keys_hook,
+    _parse_finite_float,
+    _reject_constant,
+    compute_file_sha256,
+    dumps_strict_json,
+    loads_strict_json,
+    write_json_atomic,
+)
 from .config import (
     CAUSTICS_PEAK_WARN_THRESHOLD,
     MAX_FRAMES,
-    ExrIOError,
     OutputDirectoryUnsafeError,
-    ResourceEstimate,
     ResolvedStepping,
+    ResourceEstimate,
     SimulationConfig,
     StrictJsonError,
     config_to_dict,
 )
+
+__all__ = [
+    "CAUSTICS_PATTERN",
+    "FOAM_PATTERN",
+    "GENERATOR_NAME",
+    "HEIGHT_PATTERN",
+    "MANIFEST_SCHEMA_VERSION",
+    "MAX_MANIFEST_BYTES",
+    "MAX_START_FRAME",
+    "NORMAL_PATTERN",
+    "SURFACE_HEIGHT_FILENAME",
+    "_clean_float",
+    "_clean_opt_float",
+    "_is_strict_int",
+    "_no_duplicate_keys_hook",
+    "_parse_finite_float",
+    "_reject_constant",
+    "build_frame_stats_entry",
+    "build_manifest",
+    "compute_file_sha256",
+    "derive_canonical_sequence_files",
+    "dumps_strict_json",
+    "loads_strict_json",
+    "read_and_validate_manifest_file",
+    "reconstruct_loop_diagnostics",
+    "validate_existing_manifest",
+    "write_json_atomic",
+]
 
 GENERATOR_NAME: str = "hoy-water-caustics"
 MANIFEST_SCHEMA_VERSION: str = "1.0"
@@ -34,48 +70,11 @@ CAUSTICS_PATTERN: str = "caustics_%04d.exr"
 FOAM_PATTERN: str = "foam_%04d.exr"
 SURFACE_HEIGHT_FILENAME: str = "surface_height.exr"
 
-_UTF8_BOM_BYTES: bytes = b"\xef\xbb\xbf"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-
-
-def compute_file_sha256(path: str | Path) -> str:
-    """Return lowercase hex SHA-256 digest of a regular file, raising ExrIOError on I/O errors."""
-    src = Path(path)
-    try:
-        st_before = os.stat(src)
-    except OSError as exc:
-        raise ExrIOError(f"Cannot stat file for SHA-256: {src}: {exc}") from exc
-    if not stat.S_ISREG(st_before.st_mode):
-        raise ExrIOError(f"Path for SHA-256 is not a regular file: {src}")
-
-    digest = hashlib.sha256()
-    total_bytes = 0
-    try:
-        with open(src, "rb") as fh:
-            st_open = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st_open.st_mode):
-                raise ExrIOError(f"Path for SHA-256 is not a regular file: {src}")
-            sig_open = (st_open.st_size, st_open.st_mtime_ns, st_open.st_ino)
-            while True:
-                chunk = fh.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                total_bytes += len(chunk)
-            st_after = os.fstat(fh.fileno())
-            sig_after = (st_after.st_size, st_after.st_mtime_ns, st_after.st_ino)
-    except ExrIOError:
-        raise
-    except OSError as exc:
-        raise ExrIOError(f"Failed to read file for SHA-256: {src}: {exc}") from exc
-
-    if sig_after != sig_open or total_bytes != st_open.st_size:
-        raise ExrIOError(f"File changed while computing SHA-256: {src}")
-    return digest.hexdigest()
 
 
 def reconstruct_loop_diagnostics(raw: Mapping[str, Any] | None, loop_enabled: bool) -> Any:
@@ -131,129 +130,6 @@ def reconstruct_loop_diagnostics(raw: Mapping[str, Any] | None, loop_enabled: bo
         total_midpoint_rms_ratio=_opt_f("total_midpoint_rms_ratio"),
         seam_step_ratio=_opt_f("seam_step_ratio"),
     )
-
-
-def _reject_constant(token: str) -> Any:
-    raise StrictJsonError(f"Non-standard JSON constant is forbidden: {token!r}")
-
-
-def _parse_finite_float(token: str) -> float:
-    try:
-        value = float(token)
-    except ValueError as exc:
-        raise StrictJsonError(f"Invalid JSON float token: {token!r}") from exc
-    if not math.isfinite(value):
-        raise StrictJsonError(f"JSON float overflows to non-finite value: {token!r}")
-    return value
-
-
-def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise StrictJsonError(f"Duplicate JSON object key: {key!r}")
-        obj[key] = value
-    return obj
-
-
-def loads_strict_json(raw: str | bytes, *, max_bytes: int = MAX_MANIFEST_BYTES) -> Any:
-    """Parse strict RFC-8259 JSON rejecting BOM, NaN/Inf, float overflow, and duplicate keys."""
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
-        raise StrictJsonError(f"max_bytes must be a positive int, got {max_bytes!r}")
-
-    if isinstance(raw, (bytes, bytearray, memoryview)):
-        raw_bytes = bytes(raw)
-        if len(raw_bytes) > max_bytes:
-            raise StrictJsonError(
-                f"JSON payload size {len(raw_bytes)} exceeds limit {max_bytes}"
-            )
-        if raw_bytes.startswith(_UTF8_BOM_BYTES):
-            raise StrictJsonError("UTF-8 BOM is forbidden in strict JSON")
-        try:
-            text = raw_bytes.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            raise StrictJsonError(f"Invalid UTF-8 in JSON payload: {exc}") from exc
-    elif isinstance(raw, str):
-        if raw.startswith("\ufeff"):
-            raise StrictJsonError("UTF-8 BOM is forbidden in strict JSON")
-        encoded_len = len(raw.encode("utf-8", errors="surrogatepass"))
-        if encoded_len > max_bytes:
-            raise StrictJsonError(
-                f"JSON payload size {encoded_len} exceeds limit {max_bytes}"
-            )
-        text = raw
-    else:
-        raise StrictJsonError(
-            f"Expected str or bytes for strict JSON input, got {type(raw).__name__}"
-        )
-
-    try:
-        return json.loads(
-            text,
-            parse_float=_parse_finite_float,
-            parse_constant=_reject_constant,
-            object_pairs_hook=_no_duplicate_keys_hook,
-        )
-    except StrictJsonError:
-        raise
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        raise StrictJsonError(f"Invalid JSON syntax: {exc}") from exc
-
-
-def dumps_strict_json(obj: Any, *, indent: int | None = 2) -> str:
-    """Serialize an object to strict RFC-8259 JSON with allow_nan=False."""
-    try:
-        return json.dumps(obj, indent=indent, allow_nan=False, ensure_ascii=False)
-    except (ValueError, TypeError) as exc:
-        raise StrictJsonError(f"Failed to serialize strict JSON: {exc}") from exc
-
-
-def write_json_atomic(path: str | Path, obj: Any, *, indent: int | None = 2) -> None:
-    """Write strict JSON atomically using sibling temp file, fsync, and os.replace."""
-    target = Path(path)
-    payload = (dumps_strict_json(obj, indent=indent) + "\n").encode("utf-8")
-    tmp_name = f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
-    tmp_path = target.parent / tmp_name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd: int | None = None
-    try:
-        fd = os.open(tmp_path, flags, 0o644)
-        with os.fdopen(fd, "wb") as fh:
-            fd = None
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _clean_float(value: float | int, label: str) -> float:
-    if isinstance(value, bool):
-        raise StrictJsonError(f"{label} must be numeric, got bool")
-    fval = float(value)
-    if not math.isfinite(fval):
-        raise StrictJsonError(f"{label} must be finite, got {value!r}")
-    return fval
-
-
-def _clean_opt_float(value: float | int | None, label: str) -> float | None:
-    if value is None:
-        return None
-    return _clean_float(value, label)
 
 
 def derive_canonical_sequence_files(
@@ -315,6 +191,71 @@ def _check_regular_manifest_file(manifest_path: Path) -> int:
     return st.st_size
 
 
+def _validate_manifest_files_section(cfg: dict[str, Any], files: dict[str, Any]) -> tuple[int, int, bool, bool]:
+    c_start, c_num = cfg.get("start_frame"), cfg.get("num_frames")
+    f_start, f_num, f_end = files.get("start_frame"), files.get("num_frames"), files.get("end_frame")
+
+    if not (_is_strict_int(c_start) and _is_strict_int(c_num)):
+        raise OutputDirectoryUnsafeError("Manifest config start_frame and num_frames must be integers")
+    if not (_is_strict_int(f_start) and _is_strict_int(f_num) and _is_strict_int(f_end)):
+        raise OutputDirectoryUnsafeError("Manifest files start_frame, num_frames, and end_frame must be integers")
+    if not (0 <= f_start <= MAX_START_FRAME):
+        raise OutputDirectoryUnsafeError(f"Manifest start_frame {f_start} out of range [0, {MAX_START_FRAME}]")
+    if not (1 <= f_num <= MAX_FRAMES):
+        raise OutputDirectoryUnsafeError(f"Manifest num_frames {f_num} out of range [1, {MAX_FRAMES}]")
+    if f_end != f_start + f_num - 1:
+        raise OutputDirectoryUnsafeError(
+            f"Manifest end_frame {f_end} != start_frame ({f_start}) + num_frames ({f_num}) - 1"
+        )
+    if c_start != f_start or c_num != f_num:
+        raise OutputDirectoryUnsafeError("Manifest config and files disagree on start_frame / num_frames")
+
+    for key, canonical in (
+        ("height_pattern", HEIGHT_PATTERN),
+        ("normal_pattern", NORMAL_PATTERN),
+        ("caustics_pattern", CAUSTICS_PATTERN),
+    ):
+        if key in files and files[key] != canonical:
+            raise OutputDirectoryUnsafeError(f"Non-canonical {key} in manifest: {files[key]!r}")
+
+    sh_used = _validate_optional_flag_asset(
+        files, flag_key="surface_height_used", asset_key="surface_height_file", canonical=SURFACE_HEIGHT_FILENAME
+    )
+    for key in ("surface_height_min_m", "surface_height_max_m"):
+        if key in files and files[key] is not None:
+            val = files[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise OutputDirectoryUnsafeError(f"Manifest files.{key} must be null or finite number, got {val!r}")
+
+    foam_used = _validate_optional_flag_asset(
+        files, flag_key="foam_used", asset_key="foam_pattern", canonical=FOAM_PATTERN
+    )
+    if "bathymetry_sha256" in files and files["bathymetry_sha256"] is not None:
+        b_sha = files["bathymetry_sha256"]
+        if not isinstance(b_sha, str) or not _HEX64_RE.fullmatch(b_sha):
+            raise OutputDirectoryUnsafeError(
+                f"Manifest files.bathymetry_sha256 must be 64 lowercase hex chars or null, got {b_sha!r}"
+            )
+    return f_start, f_num, sh_used, foam_used
+
+
+def _validate_optional_flag_asset(
+    files: dict[str, Any],
+    *,
+    flag_key: str,
+    asset_key: str,
+    canonical: str,
+) -> bool:
+    if flag_key in files and not isinstance(files[flag_key], bool):
+        raise OutputDirectoryUnsafeError(f"Manifest files.{flag_key} must be bool, got {files[flag_key]!r}")
+    used = bool(files.get(flag_key, False))
+    if asset_key in files and files[asset_key] is not None and files[asset_key] != canonical:
+        raise OutputDirectoryUnsafeError(f"Non-canonical {asset_key} in manifest: {files[asset_key]!r}")
+    if used and files.get(asset_key) != canonical:
+        raise OutputDirectoryUnsafeError(f"Manifest with {flag_key}=true must set {asset_key}={canonical!r}")
+    return used
+
+
 def read_and_validate_manifest_file(manifest_path: Path) -> dict[str, Any]:
     """Read (bounded, single snapshot) and strictly validate a manifest.json file."""
     _check_regular_manifest_file(manifest_path)
@@ -322,26 +263,19 @@ def read_and_validate_manifest_file(manifest_path: Path) -> dict[str, Any]:
         with open(manifest_path, "rb") as fh:
             raw_bytes = fh.read(MAX_MANIFEST_BYTES + 1)
     except OSError as exc:
-        raise OutputDirectoryUnsafeError(
-            f"Failed to read manifest {manifest_path}: {exc}"
-        ) from exc
+        raise OutputDirectoryUnsafeError(f"Failed to read manifest {manifest_path}: {exc}") from exc
     if len(raw_bytes) == 0:
         raise OutputDirectoryUnsafeError(f"Manifest file is empty: {manifest_path}")
     if len(raw_bytes) > MAX_MANIFEST_BYTES:
-        raise OutputDirectoryUnsafeError(
-            f"Manifest size grew past limit {MAX_MANIFEST_BYTES}: {manifest_path}"
-        )
+        raise OutputDirectoryUnsafeError(f"Manifest size grew past limit {MAX_MANIFEST_BYTES}: {manifest_path}")
 
     try:
         data = loads_strict_json(raw_bytes, max_bytes=MAX_MANIFEST_BYTES)
     except StrictJsonError as exc:
-        raise OutputDirectoryUnsafeError(
-            f"Manifest {manifest_path} failed strict JSON validation: {exc}"
-        ) from exc
+        raise OutputDirectoryUnsafeError(f"Manifest {manifest_path} failed strict JSON validation: {exc}") from exc
 
     if not isinstance(data, dict):
         raise OutputDirectoryUnsafeError(f"Manifest root must be a JSON object: {manifest_path}")
-
     if data.get("generator") != GENERATOR_NAME:
         raise OutputDirectoryUnsafeError(
             f"Manifest generator mismatch: expected {GENERATOR_NAME!r}, got {data.get('generator')!r}"
@@ -350,109 +284,11 @@ def read_and_validate_manifest_file(manifest_path: Path) -> dict[str, Any]:
         raise OutputDirectoryUnsafeError(
             f"Manifest schema_version mismatch: expected {MANIFEST_SCHEMA_VERSION!r}, got {data.get('schema_version')!r}"
         )
-
     gen_id = data.get("generation_id")
     if not isinstance(gen_id, str) or not _HEX32_RE.fullmatch(gen_id):
         raise OutputDirectoryUnsafeError(
             f"Manifest generation_id must be 32 lowercase hex characters, got {gen_id!r}"
         )
-
-    cfg = data.get("config")
-    files = data.get("files")
-    if not isinstance(cfg, dict) or not isinstance(files, dict):
-        raise OutputDirectoryUnsafeError(
-            "Manifest must contain object 'config' and 'files' sections"
-        )
-
-    c_start = cfg.get("start_frame")
-    c_num = cfg.get("num_frames")
-    f_start = files.get("start_frame")
-    f_num = files.get("num_frames")
-    f_end = files.get("end_frame")
-
-    if not (_is_strict_int(c_start) and _is_strict_int(c_num)):
-        raise OutputDirectoryUnsafeError(
-            "Manifest config start_frame and num_frames must be integers"
-        )
-    if not (_is_strict_int(f_start) and _is_strict_int(f_num) and _is_strict_int(f_end)):
-        raise OutputDirectoryUnsafeError(
-            "Manifest files start_frame, num_frames, and end_frame must be integers"
-        )
-
-    if not (0 <= f_start <= MAX_START_FRAME):
-        raise OutputDirectoryUnsafeError(
-            f"Manifest start_frame {f_start} out of range [0, {MAX_START_FRAME}]"
-        )
-    if not (1 <= f_num <= MAX_FRAMES):
-        raise OutputDirectoryUnsafeError(
-            f"Manifest num_frames {f_num} out of range [1, {MAX_FRAMES}]"
-        )
-    if f_end != f_start + f_num - 1:
-        raise OutputDirectoryUnsafeError(
-            f"Manifest end_frame {f_end} != start_frame ({f_start}) + num_frames ({f_num}) - 1"
-        )
-    if c_start != f_start or c_num != f_num:
-        raise OutputDirectoryUnsafeError(
-            "Manifest config and files disagree on start_frame / num_frames"
-        )
-
-    if "height_pattern" in files and files["height_pattern"] != HEIGHT_PATTERN:
-        raise OutputDirectoryUnsafeError(
-            f"Non-canonical height_pattern in manifest: {files['height_pattern']!r}"
-        )
-    if "normal_pattern" in files and files["normal_pattern"] != NORMAL_PATTERN:
-        raise OutputDirectoryUnsafeError(
-            f"Non-canonical normal_pattern in manifest: {files['normal_pattern']!r}"
-        )
-    if "caustics_pattern" in files and files["caustics_pattern"] != CAUSTICS_PATTERN:
-        raise OutputDirectoryUnsafeError(
-            f"Non-canonical caustics_pattern in manifest: {files['caustics_pattern']!r}"
-        )
-
-    if "surface_height_used" in files and not isinstance(files["surface_height_used"], bool):
-        raise OutputDirectoryUnsafeError(
-            f"Manifest files.surface_height_used must be bool, got {files['surface_height_used']!r}"
-        )
-    sh_used = bool(files.get("surface_height_used", False))
-    if "surface_height_file" in files and files["surface_height_file"] is not None:
-        if files["surface_height_file"] != SURFACE_HEIGHT_FILENAME:
-            raise OutputDirectoryUnsafeError(
-                f"Non-canonical surface_height_file in manifest: {files['surface_height_file']!r}"
-            )
-    if sh_used and files.get("surface_height_file") != SURFACE_HEIGHT_FILENAME:
-        raise OutputDirectoryUnsafeError(
-            f"Manifest with surface_height_used=true must set surface_height_file={SURFACE_HEIGHT_FILENAME!r}"
-        )
-    for key in ("surface_height_min_m", "surface_height_max_m"):
-        if key in files and files[key] is not None:
-            val = files[key]
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-                raise OutputDirectoryUnsafeError(
-                    f"Manifest files.{key} must be null or finite number, got {val!r}"
-                )
-
-    if "foam_used" in files and not isinstance(files["foam_used"], bool):
-        raise OutputDirectoryUnsafeError(
-            f"Manifest files.foam_used must be bool, got {files['foam_used']!r}"
-        )
-    foam_used = bool(files.get("foam_used", False))
-    if "foam_pattern" in files and files["foam_pattern"] is not None:
-        if files["foam_pattern"] != FOAM_PATTERN:
-            raise OutputDirectoryUnsafeError(
-                f"Non-canonical foam_pattern in manifest: {files['foam_pattern']!r}"
-            )
-    if foam_used and files.get("foam_pattern") != FOAM_PATTERN:
-        raise OutputDirectoryUnsafeError(
-            f"Manifest with foam_used=true must set foam_pattern={FOAM_PATTERN!r}"
-        )
-
-    if "bathymetry_sha256" in files and files["bathymetry_sha256"] is not None:
-        b_sha = files["bathymetry_sha256"]
-        if not isinstance(b_sha, str) or not _HEX64_RE.fullmatch(b_sha):
-            raise OutputDirectoryUnsafeError(
-                f"Manifest files.bathymetry_sha256 must be 64 lowercase hex chars or null, got {b_sha!r}"
-            )
-
     if "relight_source_generation_id" in data and data["relight_source_generation_id"] is not None:
         r_gen = data["relight_source_generation_id"]
         if not isinstance(r_gen, str) or not _HEX32_RE.fullmatch(r_gen):
@@ -460,6 +296,11 @@ def read_and_validate_manifest_file(manifest_path: Path) -> dict[str, Any]:
                 f"Manifest relight_source_generation_id must be 32 lowercase hex chars, got {r_gen!r}"
             )
 
+    cfg, files = data.get("config"), data.get("files")
+    if not isinstance(cfg, dict) or not isinstance(files, dict):
+        raise OutputDirectoryUnsafeError("Manifest must contain object 'config' and 'files' sections")
+
+    f_start, f_num, sh_used, foam_used = _validate_manifest_files_section(cfg, files)
     derive_canonical_sequence_files(
         f_start,
         f_num,

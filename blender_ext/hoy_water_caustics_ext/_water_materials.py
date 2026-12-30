@@ -206,6 +206,33 @@ def _wire_water_surface_detail(
         nt.links.new(nmap.outputs["Normal"], foam_bsdf.inputs["Normal"])
 
 
+def _build_shadow_bypass_nodes(
+    nt,
+    sn,
+    *,
+    shadow_bypass_enable: float,
+    lp_loc: tuple[float, float],
+    val_loc: tuple[float, float],
+    mul_loc: tuple[float, float],
+    max_loc: tuple[float, float],
+):
+    """Build standard LightPath shadow/diffuse ray bypass nodes shared by managed water materials."""
+    lp = nt.nodes.new("ShaderNodeLightPath")
+    lp.location = lp_loc
+    bypass_val = nt.nodes.new("ShaderNodeValue")
+    bypass_val.name = sn.NODE_SHADOW_BYPASS
+    bypass_val.label = "Shadow Bypass Enable"
+    bypass_val.location = val_loc
+    bypass_val.outputs[0].default_value = float(shadow_bypass_enable)
+    shadow_mul = sn._new_math(nt, "MULTIPLY", location=mul_loc)
+    nt.links.new(lp.outputs["Is Shadow Ray"], shadow_mul.inputs[0])
+    nt.links.new(bypass_val.outputs[0], shadow_mul.inputs[1])
+    fac_max = sn._new_math(nt, "MAXIMUM", location=max_loc, clamp=True)
+    nt.links.new(shadow_mul.outputs["Value"], fac_max.inputs[0])
+    nt.links.new(lp.outputs["Is Diffuse Ray"], fac_max.inputs[1])
+    return shadow_mul.outputs["Value"], fac_max.outputs["Value"]
+
+
 def build_water_material(
     mat_name: str,
     *,
@@ -271,24 +298,19 @@ def build_water_material(
     transparent = nt.nodes.new("ShaderNodeBsdfTransparent")
     transparent.location = (380, -80)
     transparent.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-    lp = nt.nodes.new("ShaderNodeLightPath")
-    lp.location = (40, 360)
-    bypass_val = nt.nodes.new("ShaderNodeValue")
-    bypass_val.name = sn.NODE_SHADOW_BYPASS
-    bypass_val.label = "Shadow Bypass Enable"
-    bypass_val.location = (40, 220)
-    bypass_val.outputs[0].default_value = float(shadow_bypass_enable)
-
-    shadow_mul = sn._new_math(nt, "MULTIPLY", location=(240, 300))
-    nt.links.new(lp.outputs["Is Shadow Ray"], shadow_mul.inputs[0])
-    nt.links.new(bypass_val.outputs[0], shadow_mul.inputs[1])
-    fac_max = sn._new_math(nt, "MAXIMUM", location=(420, 320), clamp=True)
-    nt.links.new(shadow_mul.outputs["Value"], fac_max.inputs[0])
-    nt.links.new(lp.outputs["Is Diffuse Ray"], fac_max.inputs[1])
+    shadow_mul_sock, fac_max_sock = _build_shadow_bypass_nodes(
+        nt,
+        sn,
+        shadow_bypass_enable=shadow_bypass_enable,
+        lp_loc=(40, 360),
+        val_loc=(40, 220),
+        mul_loc=(240, 300),
+        max_loc=(420, 320),
+    )
 
     if foam_img is not None:
         foam_bsdf, water_surface_sock = _build_water_foam_coat(
-            nt, sn, comb, fade_sock, base_bsdf.outputs["BSDF"], transparent, shadow_mul.outputs["Value"],
+            nt, sn, comb, fade_sock, base_bsdf.outputs["BSDF"], transparent, shadow_mul_sock,
             foam_img=foam_img, ext=ext, start_frame=start_frame, num_frames=num_frames,
             is_loop=is_loop, foam_strength=foam_strength, shore_foam_strength=shore_foam_strength,
             foam_color=foam_color, foam_roughness=foam_roughness, ior=ior,
@@ -299,7 +321,7 @@ def build_water_material(
 
     mix_sh = nt.nodes.new("ShaderNodeMixShader")
     mix_sh.location = (740, 80)
-    nt.links.new(fac_max.outputs["Value"], mix_sh.inputs["Fac"])
+    nt.links.new(fac_max_sock, mix_sh.inputs["Fac"])
     nt.links.new(water_surface_sock, mix_sh.inputs[1])
     nt.links.new(transparent.outputs["BSDF"], mix_sh.inputs[2])
     nt.links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])

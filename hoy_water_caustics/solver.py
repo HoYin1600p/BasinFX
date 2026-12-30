@@ -464,6 +464,16 @@ class IncrementalWaveSimulator:
             seam_step_ratio=seam_ratio,
         )
 
+    def _track_loop_frame_step(self, k: int, h_total: np.ndarray) -> None:
+        if self._n_frames < 2:
+            return
+        if k == 0:
+            self._h_first = h_total.copy()
+        else:
+            step_diff = h_total.astype(np.float64) - self._h_prev.astype(np.float64)  # type: ignore[union-attr]
+            self._interior_step_rms.append(_rms(step_diff))
+        self._h_prev = h_total.copy()
+
     def _finish_frame(self) -> SimulatedFrame:
         k = self._frame_idx
         t_frame = float(k + 1) * self._dt_frame
@@ -478,13 +488,7 @@ class IncrementalWaveSimulator:
                     self._mid_rms_total = r_val
                     self._mid_rms_b1 = r_val
                     self._mid_rms_b2 = r_val
-                if self._n_frames >= 2:
-                    if k == 0:
-                        self._h_first = h_total.copy()
-                    else:
-                        step_diff = h_total.astype(np.float64) - self._h_prev.astype(np.float64)  # type: ignore[union-attr]
-                        self._interior_step_rms.append(_rms(step_diff))
-                    self._h_prev = h_total.copy()
+                self._track_loop_frame_step(k, h_total)
         elif not self._loop:
             if self._solver_c1 is None:
                 raise RuntimeError(
@@ -521,13 +525,7 @@ class IncrementalWaveSimulator:
                 self._mid_rms_b1 = _rms(self._h_ambient + h_c1)
                 self._mid_rms_b2 = _rms(self._h_ambient + h_c2)
 
-            if self._n_frames >= 2:
-                if k == 0:
-                    self._h_first = h_total.copy()
-                else:
-                    step_diff = h_total.astype(np.float64) - self._h_prev.astype(np.float64)  # type: ignore[union-attr]
-                    self._interior_step_rms.append(_rms(step_diff))
-                self._h_prev = h_total.copy()
+            self._track_loop_frame_step(k, h_total)
 
         self._frame_idx += 1
         self._frame_sub_cursor = 0

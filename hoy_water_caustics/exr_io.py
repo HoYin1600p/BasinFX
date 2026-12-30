@@ -26,7 +26,6 @@ from ._exr_session_common import (
     write_frame_channel_exr,
 )
 from ._manifest import (
-    build_frame_stats_entry,
     derive_canonical_sequence_files,
     dumps_strict_json,
     loads_strict_json,
@@ -381,14 +380,7 @@ class BakeSession(BaseSequenceSession):
     def _complete_frame(self, frame_num: int, foam_stats: dict[str, float] | None = None) -> None:
         if self._cur_frame is None or self._cur_optics is None:
             raise RuntimeError("Current frame and optics results must be set before completing frame")
-        h_rms = float(np.sqrt(np.mean(np.square(self._cur_frame.height_m.astype(np.float64)))))
-        self._frame_stats.append(
-            build_frame_stats_entry(
-                frame_num, h_rms, self._cur_optics,
-                foam_stats=foam_stats,
-                include_soft_knee=(self._config.caustics_max_peak is not None),
-            )
-        )
+        self._record_frame_stats(frame_num, self._cur_frame.height_m, foam_stats=foam_stats)
         frame_offset = self._cur_frame.frame_offset
         self._cur_frame = self._cur_optics = self._cur_foam = None
         self._write_idx = 0
@@ -541,8 +533,7 @@ class BakeSession(BaseSequenceSession):
         if self._closed:
             return
         try:
-            if self._tx_entered:
-                self._tx.close()
+            self._close_tx_common()
         finally:
             self._closed = True
             self._cur_frame = self._cur_optics = self._cur_foam = None
@@ -568,8 +559,6 @@ def bake_sequence_to_dir(
         surface_height_path=surface_height_path,
         config_source_path=config_source_path,
     )
-    try:
-        return session.run_all(progress_cb=progress_cb, cancel_check=cancel_check)
-    finally:
-        if warnings_out is not None:
-            warnings_out.extend(session.warnings)
+    return session._run_with_warnings(
+        progress_cb=progress_cb, cancel_check=cancel_check, warnings_out=warnings_out
+    )
