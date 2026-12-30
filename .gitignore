@@ -1,0 +1,28 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & virtualenvs
+dist/
+build/
+*.egg-info/
+.venv/
+venv/
+
+# Blender backups & local render outputs
+*.blend1
+*.blend2
+*.blend@
+renders/
+out/
+tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

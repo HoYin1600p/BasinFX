@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "hoy_water_caustics_ext"
+version = "0.1.0"
+name = "HoY Water Caustics"
+tagline = "Bake animated water ripples and HDR caustics"
+maintainer = "HoYin1600p <hoyin1600p@gmail.com>"
+website = "https://github.com/HoYin1600p/BasinFX"
+type = "add-on"
+blender_version_min = "5.2.0"
+license = ["SPDX:MIT"]
+tags = ["Physics", "Lighting"]
+
+[permissions]
+files = "Read depth maps and write OpenEXR sequences and metadata"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", ".DS_Store"]
