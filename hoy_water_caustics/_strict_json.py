@@ -161,7 +161,7 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _clean_float(value: float | int, label: str) -> float:
+def _clean_float(value: float, label: str) -> float:
     if isinstance(value, bool):
         raise StrictJsonError(f"{label} must be numeric, got bool")
     fval = float(value)
@@ -170,7 +170,7 @@ def _clean_float(value: float | int, label: str) -> float:
     return fval
 
 
-def _clean_opt_float(value: float | int | None, label: str) -> float | None:
+def _clean_opt_float(value: float | None, label: str) -> float | None:
     if value is None:
         return None
     return _clean_float(value, label)
