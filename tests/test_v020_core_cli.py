@@ -1210,6 +1210,79 @@ class TestRound3CoreRegressions(unittest.TestCase):
                 ]
                 self.assertEqual(leftover, [], f"{field_name} left siblings: {leftover}")
 
+    def test_relight_in_place_rejects_same_generation_edit_during_staged_exr_scan(self) -> None:
+        from hoy_water_caustics._recovery import read_exr_generation_id as real_read_exr_gen
+
+        cfg = SimulationConfig(
+            resolution=16,
+            num_frames=2,
+            warmup_frames=0,
+            rays_per_cell_axis=1,
+            dispersion=False,
+            depth_m=1.4,
+            ior=1.333,
+            initial_spectrum=InitialSpectrumConfig(enabled=True, num_modes=2, max_wavenumber=1, amplitude_m=0.01),
+            rain=EmitterRainConfig(enabled=False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src = tdir / "src"
+            m_src = bake_sequence_to_dir(cfg, src)
+            orig_gen = str(m_src["generation_id"])
+
+            live_dir = tdir / "in_place_mid_scan"
+            shutil.copytree(src, live_dir)
+            mp = live_dir / "manifest.json"
+            caustics_p = live_dir / "caustics_0001.exr"
+            orig_caustics_bytes = caustics_p.read_bytes()
+
+            sess = RelightSession(
+                live_dir,
+                live_dir,
+                overwrite=True,
+                allow_in_place=True,
+            )
+            while sess.step_unit():
+                if sess.state == "COMMIT":
+                    break
+            self.assertEqual(sess.state, "COMMIT")
+
+            injected: dict[str, object] = {"done": False, "bytes": b"", "scanned_path": ""}
+
+            def _inject_during_staged_scan(exr_path: Path) -> str | None:
+                res = real_read_exr_gen(exr_path)
+                if not injected["done"] and ".stage." in exr_path.parent.name:
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    data["config"]["ior"] = 1.5
+                    self.assertEqual(data["generation_id"], orig_gen)
+                    tampered_text = json.dumps(data, indent=2) + "\n"
+                    mp.write_text(tampered_text, encoding="utf-8")
+                    injected["bytes"] = mp.read_bytes()
+                    injected["scanned_path"] = str(exr_path)
+                    injected["done"] = True
+                return res
+
+            with mock.patch(
+                "hoy_water_caustics.output_tx.read_exr_generation_id",
+                side_effect=_inject_during_staged_scan,
+            ):
+                with self.assertRaises(OutputDirectoryUnsafeError):
+                    sess.step_unit()
+
+            self.assertTrue(injected["done"])
+            self.assertIn(".stage.", str(injected["scanned_path"]))
+            self.assertEqual(sess.state, "FAILED")
+            # Live source directory must remain intact (no swap or overwrite).
+            self.assertEqual(mp.read_bytes(), injected["bytes"])
+            self.assertEqual(caustics_p.read_bytes(), orig_caustics_bytes)
+            self.assertEqual(real_read_exr_gen(caustics_p), orig_gen)
+            # No leftover stage/backup/trash/journal sibling artifacts (lock file allowed).
+            leftover = [
+                p.name for p in tdir.iterdir()
+                if p.name.startswith(f".{live_dir.name}.") and not p.name.endswith(".lock")
+            ]
+            self.assertEqual(leftover, [], f"leftover siblings: {leftover}")
+
 
 if __name__ == "__main__":
     unittest.main()

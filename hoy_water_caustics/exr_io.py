@@ -1942,9 +1942,11 @@ class RelightSession:
                 return True
 
             if self._state == "COMMIT":
-                self._revalidate_source_manifest()
                 prev_warn_count = len(self._tx.warnings)
-                self._tx.commit(self._expected_exr_names)
+                self._tx.commit(
+                    self._expected_exr_names,
+                    pre_swap_check=self._revalidate_source_manifest,
+                )
                 if len(self._tx.warnings) > prev_warn_count:
                     self._warnings.extend(self._tx.warnings[prev_warn_count:])
                 self._state = "COMPLETE"

@@ -295,6 +295,7 @@ def reassign_rig_sun(
     new_sun_obj,
     *,
     old_sun_obj=None,
+    old_floor_obj=None,
 ) -> list[str]:
     """Reassign sun object on a gobo rig, updating Light Linking exclusions and stored pointers."""
     from . import _light_linking as ll_mod
@@ -306,37 +307,37 @@ def reassign_rig_sun(
     if prev_sun is None and water_obj is not None:
         prev_sun = water_obj.get(own_mod.KEY_WATER_SUN_OBJ)
 
-    if _is_same_id(prev_sun, new_sun_obj):
-        if new_sun_obj is not None and floor_obj is not None and gobo_obj is not None:
-            warnings.extend(
-                ll_mod.attach_sun_floor_exclusion(new_sun_obj, floor_obj, rig_id, owner_obj=water_obj)
-            )
-        if gobo_obj is not None:
-            gobo_obj[own_mod.KEY_GOBO_SUN_OBJ] = new_sun_obj
-        if water_obj is not None:
-            water_obj[own_mod.KEY_WATER_SUN_OBJ] = new_sun_obj
-        return warnings
-
+    same_sun = _is_same_id(prev_sun, new_sun_obj)
     prev_sun_snap = _snapshot_sun_ll(prev_sun)
-    new_sun_snap = _snapshot_sun_ll(new_sun_obj)
-    had_floor_ll = {}
-    if floor_obj is not None:
-        for k in own_mod._FLOOR_LL_KEYS:
-            if k in floor_obj:
-                had_floor_ll[k] = floor_obj[k]
+    new_sun_snap = None if same_sun else _snapshot_sun_ll(new_sun_obj)
+    floor_ll_snaps: list[tuple[object, dict]] = []
+    for f_ob in (old_floor_obj, floor_obj):
+        if f_ob is not None and all(f_ob is not prev_f for prev_f, _ in floor_ll_snaps):
+            floor_ll_snaps.append((f_ob, {k: f_ob[k] for k in own_mod._FLOOR_LL_KEYS if k in f_ob}))
     had_gobo_sun = (gobo_obj is not None and own_mod.KEY_GOBO_SUN_OBJ in gobo_obj)
     prev_gobo_sun = gobo_obj.get(own_mod.KEY_GOBO_SUN_OBJ) if had_gobo_sun else None
     had_water_sun = (water_obj is not None and own_mod.KEY_WATER_SUN_OBJ in water_obj)
     prev_water_sun = water_obj.get(own_mod.KEY_WATER_SUN_OBJ) if had_water_sun else None
 
     try:
+        if same_sun:
+            if new_sun_obj is not None and floor_obj is not None and gobo_obj is not None:
+                warnings.extend(
+                    ll_mod.attach_sun_floor_exclusion(new_sun_obj, floor_obj, rig_id, owner_obj=water_obj)
+                )
+            if gobo_obj is not None:
+                gobo_obj[own_mod.KEY_GOBO_SUN_OBJ] = new_sun_obj
+            if water_obj is not None:
+                water_obj[own_mod.KEY_WATER_SUN_OBJ] = new_sun_obj
+            return warnings
+
         if gobo_obj is not None:
             gobo_obj[own_mod.KEY_GOBO_SUN_OBJ] = new_sun_obj
         if prev_sun is not None:
             warnings.extend(
-                ll_mod.release_sun_floor_exclusion(
+                ll_mod.release_sun_floors_batch(
                     prev_sun,
-                    floor_obj=floor_obj,
+                    floors=tuple(f for f in (old_floor_obj, floor_obj) if f is not None),
                     owner_obj=water_obj,
                     rig_id=rig_id,
                     exclude_gobo=gobo_obj,
@@ -350,14 +351,15 @@ def reassign_rig_sun(
             water_obj[own_mod.KEY_WATER_SUN_OBJ] = new_sun_obj
     except Exception:
         _restore_sun_ll(prev_sun_snap)
-        if new_sun_obj is not prev_sun:
+        if new_sun_snap is not None:
             _restore_sun_ll(new_sun_snap)
-        if floor_obj is not None and own_mod._is_valid_datablock(floor_obj):
-            for k in own_mod._FLOOR_LL_KEYS:
-                if k in had_floor_ll:
-                    floor_obj[k] = had_floor_ll[k]
-                elif k in floor_obj:
-                    del floor_obj[k]
+        for f_ob, had_floor_ll in floor_ll_snaps:
+            if own_mod._is_valid_datablock(f_ob):
+                for k in own_mod._FLOOR_LL_KEYS:
+                    if k in had_floor_ll:
+                        f_ob[k] = had_floor_ll[k]
+                    elif k in f_ob:
+                        del f_ob[k]
         if gobo_obj is not None and own_mod._is_valid_datablock(gobo_obj):
             if had_gobo_sun:
                 gobo_obj[own_mod.KEY_GOBO_SUN_OBJ] = prev_gobo_sun
@@ -676,6 +678,21 @@ def sync_caustic_lighting_controls(
         if rig_failed:
             continue
 
+        # 1b. Run non-rebuild sun reassignments (including NIGHT sun switches) BEFORE
+        # mutating splice node groups, floor materials, or gobo energy.
+        for gobo_obj, g_floor, prev_sun, rebuilt, sun_changed in gobo_entries:
+            if not rebuilt and sun_changed:
+                warnings.extend(
+                    reassign_rig_sun(
+                        w_obj,
+                        gobo_obj,
+                        g_floor,
+                        rig_id,
+                        sun_obj,
+                        old_sun_obj=prev_sun,
+                    )
+                )
+
         # 2. Update managed splice node groups owned by this rig.
         for ng in bpy.data.node_groups:
             if (
@@ -756,18 +773,6 @@ def sync_caustic_lighting_controls(
 
         # 4. Finalize gobo controls, NIGHT deferred rebuild flags, and energy state.
         for gobo_obj, g_floor, prev_sun, rebuilt, sun_changed in gobo_entries:
-            if not rebuilt and sun_changed:
-                warnings.extend(
-                    reassign_rig_sun(
-                        w_obj,
-                        gobo_obj,
-                        g_floor,
-                        rig_id,
-                        sun_obj,
-                        old_sun_obj=prev_sun,
-                    )
-                )
-
             g_data = getattr(gobo_obj, "data", None)
             nt_g = getattr(g_data, "node_tree", None)
             if not rebuilt:

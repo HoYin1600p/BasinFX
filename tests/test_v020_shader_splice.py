@@ -2130,6 +2130,335 @@ with tempfile.TemporaryDirectory() as td:
     assert r4h_val_err, "Explicit orphaned isolated target_materials entry did not raise ValueError!"
     results["r4_explicit_orphan_target_mat_rejected_ok"] = True
 
+    # ------------------------------------------------------------------
+    # 10. Round 5 surgical regressions:
+    #     10a: Simultaneous floor A -> B + sun S1 -> S2 / S1 -> None
+    #     10b: Same-sun, diff-sun, and late Phase 3 failure rollback
+    #     10c: Failed NIGHT sun reassignment preserves strength (0.75) & gobo energy (3.0)
+    #     10d: Originally shared zero-slot floor rollback restores isolated managed slot
+    #     10e: Genuine missing-UID spray rebuild via build_gn_spray_rig refuses over-budget
+    # ------------------------------------------------------------------
+    ll_mod = own.ll_mod
+
+    # 10a. Simultaneous floor A -> floor B + sun S1 -> S2 AND S1 -> None.
+    for p_mode, sp_floor in (("GOBO_PLUS_ABSORPTION", False), ("GOBO_PLUS_ABSORPTION", True), ("LIGHT_GOBO", False)):
+        for target_kind in ("S2", "NONE"):
+            scene = reset_scene()
+            w_r5a = make_plane("WaterR5A", size=4.0, loc=(0, 0, 0.0))
+            f_a = make_plane("FloorR5A_A", size=4.0, loc=(0, 0, -1.5))
+            f_b = make_plane("FloorR5A_B", size=4.0, loc=(0, 0, -2.0))
+            mat_a = bpy.data.materials.new("MatR5A_A")
+            sn._ensure_node_tree(mat_a)
+            f_a.data.materials.append(mat_a)
+            mat_b = bpy.data.materials.new("MatR5A_B")
+            sn._ensure_node_tree(mat_b)
+            f_b.data.materials.append(mat_b)
+            orig_col_s1 = bpy.data.collections.new("OrigLL_S1")
+            s1_d = bpy.data.lights.new("SunR5A_1", type="SUN")
+            s1 = bpy.data.objects.new("SunR5A_1", s1_d)
+            s1.rotation_euler = (math.radians(35.0), 0.0, math.radians(15.0))
+            s1.light_linking.receiver_collection = orig_col_s1
+            scene.collection.objects.link(s1)
+            s2_d = bpy.data.lights.new("SunR5A_2", type="SUN")
+            s2 = bpy.data.objects.new("SunR5A_2", s2_d)
+            s2.rotation_euler = (math.radians(40.0), 0.0, math.radians(-20.0))
+            scene.collection.objects.link(s2)
+
+            sn.apply_water_caustic_rig(
+                scene, w_r5a, f_a,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+                sun_obj=s1, projection_mode=p_mode,
+                splice_into_existing_material=sp_floor,
+                apply_h3_cycles_preset=False,
+            )
+            assert ll_mod._get_obj_link_state(s1.light_linking.receiver_collection, f_a) == "EXCLUDE"
+            assert f_a.get(own.KEY_FLOOR_SUN_OBJ) is s1
+
+            new_sun = s2 if target_kind == "S2" else None
+            sn.apply_water_caustic_rig(
+                scene, w_r5a, f_b,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=2.0,
+                sun_obj=new_sun, projection_mode=p_mode,
+                splice_into_existing_material=sp_floor,
+                apply_h3_cycles_preset=False,
+            )
+            tag = f"{p_mode}/splice={sp_floor}/{target_kind}"
+            assert s1.light_linking.receiver_collection is orig_col_s1, f"[{tag}] S1 original collection not restored!"
+            assert ll_mod.KEY_SUN_ORIG_LL_COL not in s1, f"[{tag}] S1 kept KEY_SUN_ORIG_LL_COL!"
+            assert ll_mod.KEY_SUN_MANAGED_LL_COL not in s1, f"[{tag}] S1 kept KEY_SUN_MANAGED_LL_COL!"
+            assert ll_mod._get_obj_link_state(s1.light_linking.receiver_collection, f_a) != "EXCLUDE", f"[{tag}] S1 still excludes floor A!"
+            for k in own._FLOOR_LL_KEYS:
+                assert k not in f_a, f"[{tag}] floor A retained stale LL key {k}!"
+            if target_kind == "S2":
+                assert ll_mod._get_obj_link_state(s2.light_linking.receiver_collection, f_b) == "EXCLUDE", f"[{tag}] S2 did not exclude floor B!"
+            else:
+                assert s2.light_linking.receiver_collection is None
+            own.detach_rig(w_r5a, scene=scene)
+            assert s1.light_linking.receiver_collection is orig_col_s1, f"[{tag}] S1 dirty after detach!"
+            assert s2.light_linking.receiver_collection is None, f"[{tag}] S2 dirty after detach!"
+            assert ll_mod.KEY_SUN_MANAGED_LL_COL not in s1 and ll_mod.KEY_SUN_MANAGED_LL_COL not in s2
+            for k in own._FLOOR_LL_KEYS:
+                assert k not in f_a and k not in f_b, f"[{tag}] stale floor LL key {k} after detach!"
+    results["r5_simul_floor_sun_switch_ok"] = True
+
+    # 10b. Same-sun, diff-sun, and late outer Phase 3 failure rollback keep S1 excluding floor A.
+    scene = reset_scene()
+    w_r5b = make_plane("WaterR5B", size=4.0, loc=(0, 0, 0.0))
+    f_r5b_a = make_plane("FloorR5B_A", size=4.0, loc=(0, 0, -1.5))
+    f_r5b_b = make_plane("FloorR5B_B", size=4.0, loc=(0, 0, -2.0))
+    s1_b_d = bpy.data.lights.new("SunR5B_1", type="SUN")
+    s1_b = bpy.data.objects.new("SunR5B_1", s1_b_d)
+    s1_b.rotation_euler = (math.radians(35.0), 0.0, math.radians(10.0))
+    scene.collection.objects.link(s1_b)
+    s2_b_d = bpy.data.lights.new("SunR5B_2", type="SUN")
+    s2_b = bpy.data.objects.new("SunR5B_2", s2_b_d)
+    s2_b.rotation_euler = (math.radians(40.0), 0.0, math.radians(-10.0))
+    scene.collection.objects.link(s2_b)
+
+    sn.apply_water_caustic_rig(
+        scene, w_r5b, f_r5b_a,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=s1_b, projection_mode="GOBO_PLUS_ABSORPTION",
+        apply_h3_cycles_preset=False,
+    )
+    assert ll_mod._get_obj_link_state(s1_b.light_linking.receiver_collection, f_r5b_a) == "EXCLUDE"
+
+    orig_attach_r5b = ll_mod.attach_sun_floor_exclusion
+    # Same-sun failure: mutate receiver_collection before raising to prove rollback restores S1.
+    def _boom_same_sun(sun_o, floor_o, rid, *, owner_obj=None):
+        orig_attach_r5b(sun_o, floor_o, rid, owner_obj=owner_obj)
+        ll_mod._set_obj_link_state(sun_o.light_linking.receiver_collection, f_r5b_a, "ABSENT")
+        raise RuntimeError("injected same-sun post-attach failure")
+    ll_mod.attach_sun_floor_exclusion = _boom_same_sun
+    failed_same = False
+    try:
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_r5b, f_r5b_b,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=2.0,
+                sun_obj=s1_b, projection_mode="GOBO_PLUS_ABSORPTION",
+                apply_h3_cycles_preset=False,
+            )
+        except RuntimeError as exc:
+            failed_same = "same-sun" in str(exc)
+    finally:
+        ll_mod.attach_sun_floor_exclusion = orig_attach_r5b
+    assert failed_same
+    assert ll_mod._get_obj_link_state(s1_b.light_linking.receiver_collection, f_r5b_a) == "EXCLUDE", \
+        "Same-sun rollback lost S1 exclusion of floor A!"
+    assert ll_mod._get_obj_link_state(s1_b.light_linking.receiver_collection, f_r5b_b) != "EXCLUDE", \
+        "Same-sun rollback left floor B excluded on S1!"
+    assert f_r5b_a.get(own.KEY_FLOOR_SUN_OBJ) is s1_b
+    assert w_r5b.get(own.KEY_WATER_SUN_OBJ) is s1_b
+    assert w_r5b.get(own.KEY_WATER_FLOOR_OBJ) is f_r5b_a
+
+    # Diff-sun failure: release_sun_floors_batch on S1 runs first, then attach on S2 raises.
+    def _boom_diff_sun(sun_o, floor_o, rid, *, owner_obj=None):
+        orig_attach_r5b(sun_o, floor_o, rid, owner_obj=owner_obj)
+        raise RuntimeError("injected diff-sun post-attach failure")
+    ll_mod.attach_sun_floor_exclusion = _boom_diff_sun
+    failed_diff = False
+    try:
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_r5b, f_r5b_b,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=2.0,
+                sun_obj=s2_b, projection_mode="GOBO_PLUS_ABSORPTION",
+                apply_h3_cycles_preset=False,
+            )
+        except RuntimeError as exc:
+            failed_diff = "diff-sun" in str(exc)
+    finally:
+        ll_mod.attach_sun_floor_exclusion = orig_attach_r5b
+    assert failed_diff
+    assert ll_mod._get_obj_link_state(s1_b.light_linking.receiver_collection, f_r5b_a) == "EXCLUDE", \
+        "Diff-sun rollback lost S1 exclusion of floor A!"
+    assert s2_b.light_linking.receiver_collection is None, "Diff-sun rollback leaked S2 managed collection!"
+    assert f_r5b_a.get(own.KEY_FLOOR_SUN_OBJ) is s1_b
+    for k in own._FLOOR_LL_KEYS:
+        assert k not in f_r5b_b, f"Diff-sun rollback left {k} on floor B!"
+    assert w_r5b.get(own.KEY_WATER_SUN_OBJ) is s1_b
+    assert w_r5b.get(own.KEY_WATER_FLOOR_OBJ) is f_r5b_a
+
+    # Late outer Phase 3 failure AFTER reassign_rig_sun succeeded (raises during release_sun_floor_exclusion
+    # on a deferred extra floor sun).
+    s3_b_d = bpy.data.lights.new("SunR5B_3", type="SUN")
+    s3_b = bpy.data.objects.new("SunR5B_3", s3_b_d)
+    s3_b.rotation_euler = (math.radians(42.0), 0.0, math.radians(-5.0))
+    scene.collection.objects.link(s3_b)
+    # Give f_r5b_a a different sun_obj record so deferred_floor_releases invokes _release_once(s3_b, ...)
+    # after reassign_rig_sun(s1_b -> s2_b) has already returned cleanly.
+    f_r5b_a[own.KEY_FLOOR_SUN_OBJ] = s3_b
+    orig_release_r5b = ll_mod.release_sun_floor_exclusion
+    def _boom_late_release(sun_o, *args, **kwargs):
+        if sun_o is s3_b:
+            raise RuntimeError("injected late Phase 3 failure")
+        return orig_release_r5b(sun_o, *args, **kwargs)
+    ll_mod.release_sun_floor_exclusion = _boom_late_release
+    failed_late = False
+    try:
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_r5b, f_r5b_b,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=2.0,
+                sun_obj=s2_b, projection_mode="GOBO_PLUS_ABSORPTION",
+                apply_h3_cycles_preset=False,
+            )
+        except RuntimeError as exc:
+            failed_late = "late Phase 3" in str(exc)
+    finally:
+        ll_mod.release_sun_floor_exclusion = orig_release_r5b
+    assert failed_late
+    assert ll_mod._get_obj_link_state(s1_b.light_linking.receiver_collection, f_r5b_a) == "EXCLUDE", \
+        "Late outer Phase 3 rollback lost S1 exclusion of floor A!"
+    assert s2_b.light_linking.receiver_collection is None, "Late outer Phase 3 rollback leaked S2 managed collection!"
+    f_r5b_a[own.KEY_FLOOR_SUN_OBJ] = s1_b
+    own.detach_rig(w_r5b, scene=scene)
+    results["r5_phase3_post_attach_rollback_ok"] = True
+
+    # 10c. Failed NIGHT sun reassignment leaves receiver shader strength (0.75) and gobo energy (3.0) unchanged.
+    scene = reset_scene()
+    w_r5c = make_plane("WaterR5C", size=4.0, loc=(0, 0, 0.0))
+    f_r5c = make_plane("FloorR5C", size=4.0, loc=(0, 0, -1.5))
+    s_r5c_3_d = bpy.data.lights.new("SunR5C_3", type="SUN")
+    s_r5c_3_d.energy = 3.0
+    s_r5c_3 = bpy.data.objects.new("SunR5C_3", s_r5c_3_d)
+    s_r5c_3.rotation_euler = (math.radians(35.0), 0.0, math.radians(20.0))
+    scene.collection.objects.link(s_r5c_3)
+    s_r5c_9_d = bpy.data.lights.new("SunR5C_9", type="SUN")
+    s_r5c_9_d.energy = 9.0
+    s_r5c_9 = bpy.data.objects.new("SunR5C_9", s_r5c_9_d)
+    s_r5c_9.rotation_euler = (math.radians(35.0), 0.0, math.radians(20.0))
+    scene.collection.objects.link(s_r5c_9)
+    r_r5c = sn.apply_water_caustic_rig(
+        scene, w_r5c, f_r5c,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=s_r5c_3, projection_mode="GOBO_PLUS_ABSORPTION",
+        apply_h3_cycles_preset=False,
+    )
+    gb_r5c = r_r5c["gobo_obj"]
+    gb_r5c.data.energy = 3.0
+    sp_ng_r5c = bpy.data.node_groups.new("HoY_R5C_Splice", "ShaderNodeTree")
+    sp_ng_r5c["hoy_water_managed_ng"] = True
+    sp_ng_r5c["hoy_water_group_kind"] = "caustic_splice"
+    sp_ng_r5c[own.KEY_WATER_RIG_ID] = r_r5c["rig_id"]
+    sp_ng_r5c["hoy_water_owner_obj"] = w_r5c
+    sp_ng_r5c["hoy_water_shader_projection_enabled"] = True
+    cs_r5c = sp_ng_r5c.nodes.new("ShaderNodeValue")
+    cs_r5c.name = sn.NODE_WATER_CAUSTIC_STRENGTH
+    cs_r5c.outputs[0].default_value = 0.75
+
+    orig_attach_r5c = ll_mod.attach_sun_floor_exclusion
+    def _boom_night_attach(*args, **kwargs):
+        raise RuntimeError("injected NIGHT reassign failure")
+    ll_mod.attach_sun_floor_exclusion = _boom_night_attach
+    night_failed = False
+    try:
+        try:
+            sn.sync_caustic_lighting_controls(scene, preset="NIGHT", water_obj=w_r5c, sun_obj=s_r5c_9)
+        except RuntimeError as exc:
+            night_failed = "NIGHT reassign" in str(exc)
+    finally:
+        ll_mod.attach_sun_floor_exclusion = orig_attach_r5c
+    assert night_failed
+    assert abs(float(cs_r5c.outputs[0].default_value) - 0.75) < 1e-6, \
+        f"Failed NIGHT reassign mutated shader strength: {cs_r5c.outputs[0].default_value}"
+    assert abs(float(gb_r5c.data.energy) - 3.0) < 1e-6, \
+        f"Failed NIGHT reassign mutated gobo energy: {gb_r5c.data.energy}"
+    assert ls.KEY_GOBO_PENDING_REBUILD not in gb_r5c
+    assert ls.KEY_GOBO_BASE_ENERGY not in gb_r5c
+    assert ll_mod._get_obj_link_state(s_r5c_3.light_linking.receiver_collection, f_r5c) == "EXCLUDE"
+    assert gb_r5c.get(own.KEY_GOBO_SUN_OBJ) is s_r5c_3
+    assert w_r5c.get(own.KEY_WATER_SUN_OBJ) is s_r5c_3
+    bpy.data.node_groups.remove(sp_ng_r5c)
+    own.detach_rig(w_r5c, scene=scene)
+    results["r5_failed_night_reassign_leaves_state_unchanged_ok"] = True
+
+    # 10d. Originally shared zero-slot floor rollback restores the isolated managed slot (not 0 slots).
+    scene = reset_scene()
+    w_r5d = make_plane("WaterR5D", size=4.0, loc=(0, 0, 0.0))
+    f_r5d_a = make_plane("FloorR5D_A", size=4.0, loc=(0, 0, -1.5))
+    shared_zero_mesh = f_r5d_a.data
+    assert len(shared_zero_mesh.materials) == 0
+    f_r5d_b = bpy.data.objects.new("FloorR5D_B", shared_zero_mesh)
+    scene.collection.objects.link(f_r5d_b)
+    assert shared_zero_mesh.users == 2
+    s_r5d_d = bpy.data.lights.new("SunR5D", type="SUN")
+    s_r5d = bpy.data.objects.new("SunR5D", s_r5d_d)
+    s_r5d.rotation_euler = (math.radians(35.0), 0.0, math.radians(10.0))
+    scene.collection.objects.link(s_r5d)
+
+    r_r5d = sn.apply_water_caustic_rig(
+        scene, w_r5d, f_r5d_a,
+        height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+        start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+        sun_obj=s_r5d, projection_mode="GOBO_PLUS_ABSORPTION",
+        splice_into_existing_material=False, apply_h3_cycles_preset=False,
+    )
+    assert f_r5d_a.data is not shared_zero_mesh
+    assert f_r5d_a.get(own.KEY_FLOOR_COPIED_MESH) is f_r5d_a.data
+    assert f_r5d_a.data.users == 2  # ob.data + KEY_FLOOR_COPIED_MESH
+    assert len(f_r5d_a.material_slots) == 1
+    old_fmat_r5d = f_r5d_a.material_slots[0].material
+    assert old_fmat_r5d is r_r5d["floor_mat"]
+
+    # Switch to splice mode so Phase 2 genuinely calls restore_floor_binding() which deletes
+    # KEY_FLOOR_COPIED_MESH and clears the isolated single-user mesh to 0 slots; then fail in Phase 3.
+    orig_reassign_r5d = ls.reassign_rig_sun
+    def _boom_r5d(*args, **kwargs):
+        assert len(f_r5d_a.material_slots) == 0, "Expected restore_floor_binding to clear isolated zero-slot mesh!"
+        assert f_r5d_a.data.users == 1
+        raise RuntimeError("injected R5D zero-slot rollback failure")
+    ls.reassign_rig_sun = _boom_r5d
+    failed_r5d = False
+    try:
+        try:
+            sn.apply_water_caustic_rig(
+                scene, w_r5d, f_r5d_a,
+                height_pattern_first=hr3, normal_pattern_first=nr3, caustics_pattern_first=cr3,
+                start_frame=1, num_frames=2, domain_size_m=4.0, depth_m=1.5,
+                sun_obj=s_r5d, projection_mode="GOBO_PLUS_ABSORPTION",
+                splice_into_existing_material=True, apply_h3_cycles_preset=False,
+            )
+        except RuntimeError as exc:
+            failed_r5d = "R5D zero-slot" in str(exc)
+    finally:
+        ls.reassign_rig_sun = orig_reassign_r5d
+    assert failed_r5d
+    assert len(f_r5d_a.material_slots) == 1, f"Zero-slot floor rollback left {len(f_r5d_a.material_slots)} slots!"
+    assert f_r5d_a.material_slots[0].material is old_fmat_r5d, "Zero-slot floor rollback did not restore managed mat!"
+    assert f_r5d_a.get(own.KEY_FLOOR_MANAGED_MAT) is old_fmat_r5d
+    assert f_r5d_a.get(own.KEY_FLOOR_COPIED_MESH) is f_r5d_a.data
+    assert f_r5d_b.data is shared_zero_mesh and len(f_r5d_b.material_slots) == 0
+    own.detach_rig(w_r5d, scene=scene)
+    results["r5_shared_zero_slot_floor_rollback_ok"] = True
+
+    # 10e. Genuine missing-UID spray rebuild test (deleting KEY_WATER_SPRAY_UID without passing exclude_mod).
+    scene = reset_scene()
+    w_r5e = make_plane("WaterR5E", size=20.0, loc=(0, 0, 0.0))  # 400 m^2
+    fm_img_r5e = sn.load_or_refresh_exr_sequence("test_foam_r5e", fr3, start_frame=1, num_frames=2, is_loop=True, kind="foam")
+    sp_r5e = gn.build_gn_spray_rig(w_r5e, foam_img=fm_img_r5e, cx=0.0, cy=0.0, domain_size_m=40.0, spray_density=2400.0)
+    sp_r5e.show_viewport = False
+    sp_r5e.show_render = False
+    arr_r5e = w_r5e.modifiers.new("ArrayAfterSpray", type="ARRAY")
+    arr_r5e.count = 20  # 400 * 20 = 8000 m^2 -> 800,000 > 500,000!
+    assert own.KEY_WATER_SPRAY_UID in w_r5e
+    del w_r5e[own.KEY_WATER_SPRAY_UID]
+    r5e_refused = False
+    try:
+        gn.build_gn_spray_rig(w_r5e, foam_img=fm_img_r5e, cx=0.0, cy=0.0, domain_size_m=40.0, spray_density=2400.0)
+    except ValueError as exc:
+        r5e_refused = "budget exceeded" in str(exc).lower()
+    assert r5e_refused, "Genuine missing-UID spray rebuild with downstream 20x Array was NOT refused!"
+    results["r5_spray_genuine_missing_uid_rebuild_ok"] = True
+
 # Ensure zero use_nodes deprecation warnings!
 use_nodes_warns = [w for w in captured_warnings if "use_nodes" in w]
 assert not use_nodes_warns, f"Unexpected use_nodes warnings: {use_nodes_warns}"

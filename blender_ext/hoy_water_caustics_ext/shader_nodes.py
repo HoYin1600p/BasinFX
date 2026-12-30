@@ -2771,14 +2771,8 @@ def apply_water_caustic_rig(
             return
         ob = snap["obj"]
         try:
-            for k in [k for k in list(ob.keys()) if str(k).startswith("hoy_water_")]:
-                if k not in snap["idprops"]:
-                    del ob[k]
-            for k, v in snap["idprops"].items():
-                try:
-                    ob[k] = _copy_idprop_value(v)
-                except Exception:  # noqa: BLE001
-                    pass
+            # Restore mesh/slots BEFORE idprops so restoring KEY_*_COPIED_MESH does not
+            # artificially inflate ob.data.users above 1 during single-user slot restoration.
             if snap["data"] is not None and getattr(ob, "data", None) is not snap["data"]:
                 ob.data = snap["data"]
             if (
@@ -2788,11 +2782,22 @@ def apply_water_caustic_rig(
             ):
                 while len(snap["data"].materials) > len(snap["data_mats"]):
                     snap["data"].materials.pop()
+                while len(snap["data"].materials) < len(snap["data_mats"]):
+                    snap["data"].materials.append(None)
                 for di, dm in enumerate(snap["data_mats"]):
                     if di < len(snap["data"].materials):
                         if dm is not None and not own_mod._is_valid_datablock(dm):
                             continue
                         snap["data"].materials[di] = dm
+            cur_data = getattr(ob, "data", None)
+            if (
+                cur_data is not None
+                and hasattr(cur_data, "materials")
+                and getattr(cur_data, "users", 1) == 1
+                and len(ob.material_slots) < len(snap["slots"])
+            ):
+                while len(ob.material_slots) < len(snap["slots"]):
+                    cur_data.materials.append(None)
             for si, slink, smat in snap["slots"]:
                 if si < len(ob.material_slots):
                     slot = ob.material_slots[si]
@@ -2822,6 +2827,14 @@ def apply_water_caustic_rig(
                     else:
                         slot.link = slink
                         slot.material = smat
+            for k in [k for k in list(ob.keys()) if str(k).startswith("hoy_water_")]:
+                if k not in snap["idprops"]:
+                    del ob[k]
+            for k, v in snap["idprops"].items():
+                try:
+                    ob[k] = _copy_idprop_value(v)
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception:  # noqa: BLE001
             pass
 
@@ -2851,6 +2864,8 @@ def apply_water_caustic_rig(
     deferred_floor_releases: list[tuple[object, object]] = []
     prev_recv_snaps: list = []
     prev_spliced_mat_state: list[tuple[object, object]] = []
+    tx_sun_ll_snaps: dict[int, dict] = {}
+    tx_floor_ll_snaps: list[tuple[object, dict]] = []
     splice_journal: dict = {}
     gobos_to_remove: list = []
     old_gobo_data_to_remove: list = []
@@ -3412,7 +3427,28 @@ def apply_water_caustic_rig(
             warnings.extend(sp_warns)
 
         # Phase 3: Update sun Light Linking only after splices succeed.
+        def _snap_phase3_sun(s_obj) -> None:
+            if s_obj is None or id(s_obj) in tx_sun_ll_snaps:
+                return
+            snap_s = ls_mod._snapshot_sun_ll(s_obj)
+            if snap_s is not None:
+                tx_sun_ll_snaps[id(s_obj)] = snap_s
+
+        def _snap_phase3_floor_ll(f_obj) -> None:
+            if f_obj is None or any(f_obj is prev_f for prev_f, _ in tx_floor_ll_snaps):
+                return
+            tx_floor_ll_snaps.append((f_obj, {k: f_obj[k] for k in own_mod._FLOOR_LL_KEYS if k in f_obj}))
+
+        _snap_phase3_sun(prev_sun)
+        _snap_phase3_sun(sun_obj)
+        _snap_phase3_floor_ll(prev_floor)
+        _snap_phase3_floor_ll(floor_obj)
+        for df_obj, df_sun in deferred_floor_releases:
+            _snap_phase3_sun(df_sun)
+            _snap_phase3_floor_ll(df_obj)
+
         if effective_mode in ("LIGHT_GOBO", "GOBO_PLUS_ABSORPTION"):
+            old_floor_arg = prev_floor if prev_floor is not floor_obj else None
             warnings.extend(
                 ls_mod.reassign_rig_sun(
                     water_obj,
@@ -3421,8 +3457,14 @@ def apply_water_caustic_rig(
                     rig_id,
                     sun_obj,
                     old_sun_obj=(prev_sun if prev_sun is not sun_obj else None),
+                    old_floor_obj=old_floor_arg,
                 )
             )
+            if prev_sun is not None and not ls_mod._is_same_id(prev_sun, sun_obj):
+                if old_floor_arg is not None:
+                    released_pairs.add((id(prev_sun), id(old_floor_arg)))
+                if floor_obj is not None:
+                    released_pairs.add((id(prev_sun), id(floor_obj)))
             for df_obj, df_sun in deferred_floor_releases:
                 if df_obj is None or df_obj is floor_obj or df_sun is None:
                     continue
@@ -3469,6 +3511,17 @@ def apply_water_caustic_rig(
         cs_mod.rollback_receiver_splice_journal(
             splice_journal, rig_id=rig_id, owner_obj=water_obj
         )
+        if tx_sun_ll_snaps:
+            from . import _lighting_sync as _ls_rb
+            for sun_snap in tx_sun_ll_snaps.values():
+                _ls_rb._restore_sun_ll(sun_snap)
+        for f_ob, had_floor_ll in tx_floor_ll_snaps:
+            if own_mod._is_valid_datablock(f_ob):
+                for k in own_mod._FLOOR_LL_KEYS:
+                    if k in had_floor_ll:
+                        f_ob[k] = had_floor_ll[k]
+                    elif k in f_ob:
+                        del f_ob[k]
         _restore_obj_state(tx_water_snap)
         _restore_obj_state(tx_floor_snap)
         _restore_obj_state(tx_prev_floor_snap)
