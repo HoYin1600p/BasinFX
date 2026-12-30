@@ -8,7 +8,7 @@ import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, ClassVar
 
 import numpy as np
 import OpenImageIO as oiio
@@ -316,6 +316,15 @@ class RelightSession(BaseSequenceSession):
     """Resumable unit-stepped relighter reusing baked heights (and optional foam) without PDE/foam."""
 
     _session_label: str = "RelightSession"
+    _STATE_METHODS: ClassVar[dict[str, str]] = {
+        "NEW": "_step_new",
+        "PREFLIGHT": "_step_preflight",
+        "READ": "_step_read",
+        "OPTICS": "_step_optics",
+        "WRITE": "_step_write",
+        "FINALIZE": "_step_finalize",
+        "COMMIT": "_step_commit",
+    }
 
     def __init__(
         self,
@@ -561,37 +570,16 @@ class RelightSession(BaseSequenceSession):
     def _step_optics(self) -> None:
         self._step_optics_common(self._frame_offset + 1)
 
-    def _step_commit(self) -> bool:
-        self._commit_tx_common(pre_swap_check=self._revalidate_source_manifest)
-        self.close()
-        return False
+    def _pre_swap_check_hook(self) -> Callable[[], None] | None:
+        return self._revalidate_source_manifest
 
-    def _dispatch_state(self) -> bool | None:
-        handlers: dict[str, Callable[[], bool | None]] = {
-            "NEW": self._step_new,
-            "PREFLIGHT": self._step_preflight,
-            "READ": self._step_read,
-            "OPTICS": self._step_optics,
-            "WRITE": self._step_write,
-            "FINALIZE": self._step_finalize,
-            "COMMIT": self._step_commit,
-        }
-        return self._dispatch_state_from_map(handlers)
-
-    def close(self) -> None:
-        """Idempotently release locks and clean uncommitted stage."""
-        if self._closed:
-            return
-        try:
-            self._close_tx_common()
-        finally:
-            if self._src_lock_fh is not None:
-                try:
-                    release_lock(self._src_lock_fh)
-                finally:
-                    self._src_lock_fh = None
-            self._closed = True
-            self._cur_height = self._cur_foam = self._cur_optics = self._optics = None
+    def _on_close_cleanup(self) -> None:
+        if self._src_lock_fh is not None:
+            try:
+                release_lock(self._src_lock_fh)
+            finally:
+                self._src_lock_fh = None
+        self._cur_height = self._cur_foam = self._cur_optics = self._optics = None
 
 
 def relight_sequence_from_dir(

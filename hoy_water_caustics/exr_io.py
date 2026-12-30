@@ -11,7 +11,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import OpenImageIO as oiio
@@ -283,6 +283,18 @@ class BakeSession(BaseSequenceSession):
     """Resumable unit-stepped sequence baker over a transactional output directory."""
 
     _session_label: str = "BakeSession"
+    _STATE_METHODS: ClassVar[dict[str, str]] = {
+        "NEW": "_step_new",
+        "PREFLIGHT": "_step_preflight",
+        "FOAM_WARMUP": "_step_foam_warmup",
+        "WARMUP": "_step_sim",
+        "ALIGN": "_step_sim",
+        "SIMULATE": "_step_sim",
+        "OPTICS": "_step_optics",
+        "WRITE": "_step_write",
+        "FINALIZE": "_step_finalize",
+        "COMMIT": "_step_commit",
+    }
 
     def __init__(
         self,
@@ -501,36 +513,9 @@ class BakeSession(BaseSequenceSession):
             raise RuntimeError("Current frame must be initialized in OPTICS")
         self._step_optics_common(self._cur_frame.frame_offset + 1)
 
-    def _step_commit(self) -> bool:
-        self._commit_tx_common()
-        self.close()
-        return False
-
-    def _dispatch_state(self) -> bool | None:
-        handlers: dict[str, Callable[[], bool | None]] = {
-            "NEW": self._step_new,
-            "PREFLIGHT": self._step_preflight,
-            "FOAM_WARMUP": self._step_foam_warmup,
-            "WARMUP": self._step_sim,
-            "ALIGN": self._step_sim,
-            "SIMULATE": self._step_sim,
-            "OPTICS": self._step_optics,
-            "WRITE": self._step_write,
-            "FINALIZE": self._step_finalize,
-            "COMMIT": self._step_commit,
-        }
-        return self._dispatch_state_from_map(handlers)
-
-    def close(self) -> None:
-        """Idempotently release locks and clean uncommitted stage."""
-        if self._closed:
-            return
-        try:
-            self._close_tx_common()
-        finally:
-            self._closed = True
-            self._cur_frame = self._cur_optics = self._cur_foam = None
-            self._optics = self._foam = self._sim = None
+    def _on_close_cleanup(self) -> None:
+        self._cur_frame = self._cur_optics = self._cur_foam = None
+        self._optics = self._foam = self._sim = None
 
 
 def bake_sequence_to_dir(

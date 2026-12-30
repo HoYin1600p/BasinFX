@@ -23,6 +23,26 @@ def _get_or_create_managed_material(existing_mat, fallback_name: str, rig_id: st
     return mat
 
 
+def _maybe_offshore_fade_mask(
+    nt,
+    sep,
+    cx: float,
+    cy: float,
+    offshore_fade_start_m: float,
+    offshore_fade_end_m: float,
+    *,
+    location: tuple[float, float],
+):
+    if float(offshore_fade_end_m) > 0.0 and float(offshore_fade_end_m) > float(offshore_fade_start_m):
+        from . import _caustic_splice as cs_mod
+
+        return cs_mod.build_offshore_fade_mask(
+            nt, sep.outputs["X"], sep.outputs["Y"], cx, cy,
+            offshore_fade_start_m, offshore_fade_end_m, location=location,
+        )
+    return None
+
+
 def _build_water_foam_coat(
     nt,
     sn,
@@ -374,13 +394,9 @@ def build_water_material(
     nt.links.new(v_sock, comb.inputs["Y"])
 
     ext = "REPEAT" if (mode == "periodic" or tile_world_xy) else "EXTEND"
-    fade_sock = None
-    if float(offshore_fade_end_m) > 0.0 and float(offshore_fade_end_m) > float(offshore_fade_start_m):
-        from . import _caustic_splice as cs_mod
-
-        fade_sock = cs_mod.build_offshore_fade_mask(
-            nt, sep.outputs["X"], sep.outputs["Y"], cx, cy, offshore_fade_start_m, offshore_fade_end_m, location=(-620, -560)
-        )
+    fade_sock = _maybe_offshore_fade_mask(
+        nt, sep, cx, cy, offshore_fade_start_m, offshore_fade_end_m, location=(-620, -560)
+    )
 
     bsdf_id = "ShaderNodeBsdfRefraction" if style == "REFRACTION" else "ShaderNodeBsdfGlass"
     base_bsdf = nt.nodes.new(bsdf_id)
@@ -771,13 +787,9 @@ def build_floor_material(
     sep.location = (-1020, 0)
     nt.links.new(geo.outputs["Position"], sep.inputs["Vector"])
 
-    fade_sock = None
-    if float(offshore_fade_end_m) > 0.0 and float(offshore_fade_end_m) > float(offshore_fade_start_m):
-        from . import _caustic_splice as cs_mod
-
-        fade_sock = cs_mod.build_offshore_fade_mask(
-            nt, sep.outputs["X"], sep.outputs["Y"], cx, cy, offshore_fade_start_m, offshore_fade_end_m, location=(-840, -680)
-        )
+    fade_sock = _maybe_offshore_fade_mask(
+        nt, sep, cx, cy, offshore_fade_start_m, offshore_fade_end_m, location=(-840, -680)
+    )
 
     z_surf_sock, d_node, base_att = _build_floor_depth_and_absorption(
         nt, sn, sep, fade_sock, base_col,

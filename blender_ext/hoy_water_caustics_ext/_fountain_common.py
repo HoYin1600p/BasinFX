@@ -463,6 +463,32 @@ class _GNBuilder:
         self.lk(inst.outputs["Instances"], set_mat.inputs["Geometry"])
         self.lk(set_mat.outputs["Geometry"], dst.inputs["Geometry"])
 
+    def finish_guarded_droplets(
+        self,
+        src,
+        dst,
+        pos_sock,
+        vel_sock,
+        rad_sock,
+        u_cyc_sock,
+        z_guard_sock,
+        z_min: float,
+        stretch_t_sock,
+        droplet_mat,
+    ) -> None:
+        guard = self.mop(
+            "MULTIPLY",
+            self.mop("MULTIPLY", self.mop("GREATER_THAN", u_cyc_sock, 0.045), self.mop("LESS_THAN", u_cyc_sock, 0.955)),
+            self.mop("GREATER_THAN", z_guard_sock, z_min),
+        )
+        final_rad = self.mop("MULTIPLY", rad_sock, guard)
+        stretch = self.mr(stretch_t_sock, 0.0, 1.0, 1.85, 1.25, clamp=True)
+        sc = self.n("ShaderNodeCombineXYZ")
+        self.lk(final_rad, sc.inputs["X"])
+        self.lk(final_rad, sc.inputs["Y"])
+        self.lk(self.mop("MULTIPLY", final_rad, stretch), sc.inputs["Z"])
+        self.finish_droplet_instances(src, dst, pos_sock, vel_sock, sc.outputs["Vector"], droplet_mat)
+
 
 def _init_managed_gn_tree(
     ng_name: str,
