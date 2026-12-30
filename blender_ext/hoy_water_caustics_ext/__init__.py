@@ -1,6 +1,6 @@
 """HoY Water Caustics Blender 5.2 LTS Extension."""
 
-from __future__ import annotations
+import logging
 
 import bpy
 from bpy.app.handlers import persistent
@@ -8,6 +8,8 @@ from bpy.app.handlers import persistent
 from . import _core_bridge
 from . import _rig_ownership as own_mod
 from . import operators
+
+_log = logging.getLogger(__name__)
 
 _RECONCILE_TIMER_PENDING = False
 _PRESET_ENUM_ITEMS: list[tuple[str, str, str]] = []
@@ -27,8 +29,8 @@ def _deferred_reconcile():
     _RECONCILE_TIMER_PENDING = False
     try:
         own_mod.reconcile_orphaned_rigs()
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("Deferred orphan reconcile failed: %s", exc)
     return None
 
 

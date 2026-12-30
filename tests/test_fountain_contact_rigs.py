@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 from pathlib import Path
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import unittest
@@ -1550,8 +1549,8 @@ class TestFountainContactBlenderSmoke(unittest.TestCase):
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHONPYCACHEPREFIX"] = os.environ.get("PYTHONPYCACHEPREFIX") or str(tdir / "pycache")
 
-            install = subprocess.run(
-                [
+            install = subprocess.run(  # nosec B603
+                [  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
                     str(blender_exe),
                     "-b",
                     "--python-exit-code",
@@ -1575,8 +1574,8 @@ class TestFountainContactBlenderSmoke(unittest.TestCase):
 
             inner = tdir / "smoke.py"
             inner.write_text(_BLENDER_SMOKE_SCRIPT, encoding="utf-8", newline="\n")
-            run = subprocess.run(
-                [str(blender_exe), "-b", "--python-exit-code", "1", "--python", str(inner), "--", str(work_dir)],
+            run = subprocess.run(  # nosec B603
+                [str(blender_exe), "-b", "--python-exit-code", "1", "--python", str(inner), "--", str(work_dir)],  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
                 cwd=str(tdir),
                 env=env,
                 capture_output=True,

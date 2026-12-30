@@ -1,7 +1,6 @@
 """Operators for baking water caustics sequences and managing scene rigs."""
 
-from __future__ import annotations
-
+import logging
 import math
 import shutil
 import tempfile
@@ -15,6 +14,8 @@ from . import _core_bridge
 from . import _rig_ownership as own_mod
 from . import gn_ripples
 from . import shader_nodes
+
+_log = logging.getLogger(__name__)
 
 # Active modal bake sessions keyed by unique token string.
 _ACTIVE_SESSIONS: dict[str, dict] = {}
@@ -275,8 +276,8 @@ def _close_session_entry(token: str, *, cancel: bool = False) -> None:
         try:
             if bpy.app.timers.is_registered(timer_fn):
                 bpy.app.timers.unregister(timer_fn)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("Timer unregister failed during session cleanup: %s", exc)
         entry["timer_fn"] = None
     wm = entry.get("wm")
     event_timer = entry.get("event_timer")
@@ -1201,7 +1202,6 @@ class HOY_OT_clear_fountain_contact_rigs(bpy.types.Operator):
     def execute(self, context):
         from . import fountain_rigs
 
-        props = context.scene.hoy_water_caustics
         try:
             ic_stats = fountain_rigs.remove_all_impact_contact_rigs()
             fs_cnt = fountain_rigs.remove_fountain_stream_rig(owner_key=None)

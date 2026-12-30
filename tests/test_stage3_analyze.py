@@ -552,8 +552,8 @@ class TestStage3Analyze(unittest.TestCase):
                         "use_native_cpu": True,
                         "hybridbackforward_enable": True,
                         "hybridbackforward_lightpartition_opencl": None,
-                        "pass_used": "DENOISED",
-                        "secret_path": "/private/secret/location",
+                        "pass_used": "DENOISED",  # nosec B105
+                        "secret_path": "/private/secret/location",  # nosec B105
                     }
                 ),
                 encoding="utf-8",

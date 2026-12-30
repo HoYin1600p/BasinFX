@@ -249,7 +249,6 @@ def _independent_supersample_caustics_oracle(
 class TestCausticsAndDDA(unittest.TestCase):
     def test_quadratic_algebra_edge_cases(self) -> None:
         # 1. Negative discriminant g(s) = s^2 - 0.01*s + 0.00005 has disc = 1e-4 - 2e-4 < 0 -> ZERO hits.
-        bathy_neg = np.array([[0.00005, 0.0], [0.0, 1.00005]], dtype=np.float32)
         # Wait: verify with actual cell corners giving A=1, B=-0.01, C=0.00005!
         # Let d00=0.00005, d10=0.0, d01=0.0, d11=1.00005 => c_dd = 1.0001.
         # Exact g(s) = s^2 - 0.01s + 0.00005 with dgx=1, dgy=1, tz=-0.01, dx_m=1:
@@ -260,7 +259,6 @@ class TestCausticsAndDDA(unittest.TestCase):
         # Adjust d_corners proportionally to dgx*dgy = tx*(-ty)/dx^2.
         dgx = float(ray[0, 0] / dx_m)
         dgy = float(-ray[0, 1] / dx_m)
-        tz = float(ray[0, 2])
         c_dd = 1.0 / (dgx * dgy)
         bathy_quad = np.full((4, 4), 0.5, dtype=np.float32)
         bathy_quad[0, 0] = 0.00005

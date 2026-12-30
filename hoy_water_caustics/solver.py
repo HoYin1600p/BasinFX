@@ -486,10 +486,16 @@ class IncrementalWaveSimulator:
                         self._interior_step_rms.append(_rms(step_diff))
                     self._h_prev = h_total.copy()
         elif not self._loop:
-            assert self._solver_c1 is not None
+            if self._solver_c1 is None:
+                raise RuntimeError(
+                    "Primary wave solver must be initialized when forced emitters are active"
+                )
             h_total = (self._h_ambient + self._solver_c1.height_m).astype(np.float32, copy=True)
         else:
-            assert self._solver_c1 is not None and self._solver_c2 is not None
+            if self._solver_c1 is None or self._solver_c2 is None:
+                raise RuntimeError(
+                    "Primary and secondary wave solvers must be initialized for looping forced emitters"
+                )
             h_c1 = self._solver_c1.height_m
             v_c1 = self._solver_c1.velocity_m_s
             h_c2 = self._solver_c2.height_m
@@ -595,7 +601,8 @@ class IncrementalWaveSimulator:
             return None
 
         if self._phase == "ALIGN":
-            assert self._solver_c2 is not None
+            if self._solver_c2 is None:
+                raise RuntimeError("Secondary wave solver must be initialized in ALIGN phase")
             batch = min(MAX_SUBSTEPS_PER_UNIT, self._m_cycle - self._align_cursor)
             if self._align_frame_cb is None:
                 executed = self._solver_c2.step_substeps(

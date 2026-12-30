@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import math
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -147,7 +145,6 @@ class TestNonPlanarSurface(unittest.TestCase):
         self.assertAlmostEqual(float(np.mean(green)), 1.0, delta=0.01)
 
         # Verify periodic seam continuity on both X and Y borders.
-        dx_m = domain_l / float(res)
         # Adjacent cells across periodic seam differ by at most 1 cell step (not wrap discontinuity).
         seam_y = float(np.max(np.abs(green[0, :] - green[-1, :])))
         self.assertLess(seam_y, 1e-5, f"Y periodic seam={seam_y}")
@@ -499,7 +496,6 @@ class TestNonPlanarSurface(unittest.TestCase):
             with tx:
                 while tx.step_preflight():
                     pass
-                cfg_tx = SimulationConfig(resolution=res, num_frames=1, mode="bounded", warmup_frames=0, rays_per_cell_axis=1)
                 h_p = tx.stage_dir / "height_0001.exr"
                 n_p = tx.stage_dir / "normal_0001.exr"
                 c_p = tx.stage_dir / "caustics_0001.exr"

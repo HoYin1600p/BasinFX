@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import unittest
@@ -59,8 +59,8 @@ def _run_blender(
     env: dict[str, str],
     timeout_s: float = 180.0,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        [str(blender_exe), "-b", "--python-exit-code", "1", *args],
+    proc = subprocess.run(  # nosec B603
+        [str(blender_exe), "-b", "--python-exit-code", "1", *args],  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         cwd=str(cwd),
         env=env,
         capture_output=True,

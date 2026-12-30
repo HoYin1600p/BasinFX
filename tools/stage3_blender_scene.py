@@ -254,7 +254,7 @@ def _read_exr_median_rgb(path: Path) -> list[float]:
     img = bpy.data.images.load(str(path), check_existing=False)
     try:
         w, h = img.size
-        px = np.array(img.pixels[:], dtype=np.float32).reshape(h, w, 4)
+        px = np.array(img.pixels[:], dtype=np.float32).reshape((h, w, 4))
         med = np.median(px[..., :3].reshape(-1, 3), axis=0)
         return [float(v) for v in med]
     finally:
@@ -552,8 +552,10 @@ def main() -> int:
     props.gobo_spread_deg = 0.25
     props.apply_h3_cycles_preset = False
 
-    assert bpy.ops.hoy_water.bake_sequence() == {"FINISHED"}
-    assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
+    if bpy.ops.hoy_water.bake_sequence() != {"FINISHED"}:
+        raise RuntimeError("bake_sequence did not finish")
+    if bpy.ops.hoy_water.apply_water_caustic_rig() != {"FINISHED"}:
+        raise RuntimeError("apply_water_caustic_rig did not finish")
 
     # 3a. Flat-water irradiance parity.
     cal_water.hide_render = True
@@ -635,7 +637,8 @@ def main() -> int:
     props.caustic_strength = 0.0
     assert bpy.ops.hoy_water.apply_water_caustic_rig() == {"FINISHED"}
     _render_raw_exr(scene, out_dir / "shader_proj_parity_rig.exr", seed=101)
-    assert bpy.ops.hoy_water.detach_water_caustic_rig() == {"FINISHED"}
+    if bpy.ops.hoy_water.detach_water_caustic_rig() != {"FINISHED"}:
+        raise RuntimeError("detach_water_caustic_rig did not finish")
     _render_raw_exr(scene, out_dir / "shader_proj_parity_sun.exr", seed=101)
 
     # 3e-2. Projected asymmetric L-marker (vertical sun so projection centers on [-2,+2]^2).
@@ -719,7 +722,8 @@ def main() -> int:
     remaining_gobos = [
         o for o in bpy.data.objects if o.type == "LIGHT" and o.get("hoy_water_owner_obj") == cal_water
     ]
-    assert not remaining_gobos, f"Expected auto-switch to SHADER_PROJECTION, found gobos {remaining_gobos}"
+    if remaining_gobos:
+        raise RuntimeError(f"Expected auto-switch to SHADER_PROJECTION, found gobos {remaining_gobos}")
     _render_raw_exr(scene, out_dir / "shader_proj_beach.exr", seed=101)
 
     props.absorption_density = 0.0

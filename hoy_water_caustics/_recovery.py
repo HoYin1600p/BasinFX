@@ -12,7 +12,6 @@ from typing import Any, BinaryIO, Callable, Iterable
 import OpenImageIO as oiio
 
 from ._manifest import (
-    MAX_MANIFEST_BYTES,
     loads_strict_json,
     write_json_atomic,
 )
@@ -878,7 +877,10 @@ def reconcile_recovery_state(
             "preserving all data"
         )
 
-    assert journal is not None
+    if journal is None:
+        raise RuntimeError(
+            f"Missing recovery journal for action {action!r} on {canonical_target}"
+        )
     tx_id: str = journal["tx_id"]
     j_stage = parent / journal["stage_dir_name"]
     j_backup = parent / journal["backup_dir_name"]

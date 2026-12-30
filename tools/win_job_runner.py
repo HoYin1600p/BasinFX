@@ -19,7 +19,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import os
-import subprocess
+import subprocess  # nosec B404
 import threading
 import time
 from typing import Mapping, Sequence

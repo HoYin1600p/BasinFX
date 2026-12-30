@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import tempfile
 from typing import Sequence
 import uuid
@@ -49,7 +49,7 @@ def _get_parent_image_name(ppid: int | None = None) -> str | None:
     target_pid = os.getppid() if ppid is None else int(ppid)
     if os.name == "nt":
         try:
-            proc = subprocess.run(
+            proc = subprocess.run(  # nosec B603, B607
                 ["tasklist", "/FI", f"PID eq {target_pid}", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
