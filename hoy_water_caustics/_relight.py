@@ -50,7 +50,6 @@ from .config import (
     config_from_dict,
     config_to_dict,
 )
-from .output_tx import OutputTransaction
 
 _RELIGHT_ALLOWED_OVERRIDE_KEYS: frozenset[str] = frozenset({
     "sun_dir",
@@ -385,21 +384,19 @@ class RelightSession(BaseSequenceSession):
         append_low_cap_warning(self._config, self._warnings)
 
         forbidden = [p for p in (None if self._in_place else src_canonical, self._bathymetry_path) if p is not None]
-        self._tx = OutputTransaction(
-            self._out_dir, overwrite=self._overwrite,
-            required_disk_bytes=self._resources.estimated_disk_bytes,
-            forbidden_aliases=forbidden, manifest_validator=validate_existing_manifest,
-        )
         self._src_lock_fh: BinaryIO | None = None
         self._src_manifest_stat: tuple[int, int, int, int] | None = None
-        self._init_common_state()
+        self._init_tx_and_expected(
+            self._out_dir,
+            self._overwrite,
+            forbidden,
+            include_surface_height=self._src_surf_used,
+            include_foam=self._keep_foam,
+            manifest_validator=validate_existing_manifest,
+        )
         self._frame_offset = 0
         self._cur_height: np.ndarray | None = None
         self._cur_foam: np.ndarray | None = None
-        self._expected_exr_names = derive_canonical_sequence_files(
-            self._config.start_frame, self._config.num_frames,
-            include_surface_height=self._src_surf_used, include_foam=self._keep_foam,
-        )
         optics_units, write_units = estimate_optics_and_write_units(self._config, include_foam=self._keep_foam)
         self._total_units = 2 + self._config.num_frames * (1 + optics_units + write_units) + 2
 

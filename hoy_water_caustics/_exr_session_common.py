@@ -24,6 +24,7 @@ from ._manifest import (
     SURFACE_HEIGHT_FILENAME,
     build_frame_stats_entry,
     build_manifest,
+    derive_canonical_sequence_files,
     write_json_atomic,
 )
 from ._recovery import STAGE_MARKER_FILENAME, lstat_no_blocked_reparse
@@ -496,6 +497,31 @@ class BaseSequenceSession:
         self._state = "COMPLETE"
         self._stage_label = "Complete"
         self._completed_units = self._total_units
+
+    def _init_tx_and_expected(
+        self,
+        out_dir: Path,
+        overwrite: bool,
+        forbidden: list[Path],
+        *,
+        include_surface_height: bool,
+        include_foam: bool,
+        manifest_validator: Callable[[Path], Any],
+    ) -> None:
+        self._tx = OutputTransaction(
+            out_dir,
+            overwrite=overwrite,
+            required_disk_bytes=self._resources.estimated_disk_bytes,
+            forbidden_aliases=forbidden,
+            manifest_validator=manifest_validator,
+        )
+        self._init_common_state()
+        self._expected_exr_names = derive_canonical_sequence_files(
+            self._config.start_frame,
+            self._config.num_frames,
+            include_surface_height=include_surface_height,
+            include_foam=include_foam,
+        )
 
     def _record_frame_stats(
         self,

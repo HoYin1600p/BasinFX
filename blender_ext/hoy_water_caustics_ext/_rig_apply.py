@@ -74,6 +74,23 @@ _APPLY_PARAM_KEYS = frozenset({
 })
 
 
+def _common_domain_kw(resolved: dict, cx: float, cy: float, rig_id: str) -> dict:
+    keys = (
+        "domain_size_m",
+        "mode",
+        "ior",
+        "start_frame",
+        "num_frames",
+        "is_loop",
+        "tile_world_xy",
+        "offshore_fade_start_m",
+        "offshore_fade_end_m",
+    )
+    kw = {k: resolved[k] for k in keys}
+    kw.update({"cx": cx, "cy": cy, "rig_id": rig_id})
+    return kw
+
+
 def _build_and_bind_water(
     sn,
     cs_mod,
@@ -87,28 +104,17 @@ def _build_and_bind_water(
     old_water_splice_mat,
     warnings: list[str],
 ):
-    common_kw = {
+    common_kw = _common_domain_kw(resolved, cx, cy, rig_id)
+    common_kw.update({
         "height_img": images["height_img"],
         "normal_img": images["normal_img"],
-        "cx": cx,
-        "cy": cy,
-        "domain_size_m": resolved["domain_size_m"],
-        "mode": resolved["mode"],
-        "ior": resolved["ior"],
-        "start_frame": resolved["start_frame"],
-        "num_frames": resolved["num_frames"],
-        "is_loop": resolved["is_loop"],
         "use_true_displacement": resolved["use_true_displacement"],
         "foam_img": images["foam_img"],
         "foam_strength": resolved["foam_strength"],
         "shore_foam_strength": resolved["shore_foam_strength"],
         "foam_color": resolved["foam_color"],
         "foam_roughness": resolved["foam_roughness"],
-        "tile_world_xy": resolved["tile_world_xy"],
-        "offshore_fade_start_m": resolved["offshore_fade_start_m"],
-        "offshore_fade_end_m": resolved["offshore_fade_end_m"],
-        "rig_id": rig_id,
-    }
+    })
     use_splice = False
     if resolved["splice_into_existing_water"]:
         orig_water_mat = cs_mod.resolve_canonical_water_source_material(water_obj)
@@ -288,17 +294,17 @@ def _build_phase1_assets(
     splice_ng_full = None
     splice_ng_absorb = None
     if wants_splice:
-        base_kw = {
-            "rig_id": rig_id, "owner_obj": water_obj,
+        base_kw = _common_domain_kw(resolved, cx, cy, rig_id)
+        base_kw.update({
+            "owner_obj": water_obj,
             "caustics_img": images["caustics_img"],
             "secondary_caustics_img": images["secondary_caustics_img"],
-            "cx": cx, "cy": cy, "z_water": z_water,
-            "domain_size_m": resolved["domain_size_m"], "depth_m": resolved["depth_m"],
-            "mode": resolved["mode"], "sun_dir_unit": sun_dir_unit,
+            "z_water": z_water,
+            "depth_m": resolved["depth_m"],
+            "sun_dir_unit": sun_dir_unit,
             "secondary_sun_dir_unit": secondary_sun_dir_unit,
-            "ior": resolved["ior"], "secondary_ior": secondary_ior,
-            "start_frame": resolved["start_frame"], "num_frames": resolved["num_frames"],
-            "is_loop": resolved["is_loop"], "bathymetry_used": resolved["bathymetry_used"],
+            "secondary_ior": secondary_ior,
+            "bathymetry_used": resolved["bathymetry_used"],
             "projection_mode": effective_mode,
             "caustic_golden_mix": resolved["caustic_golden_mix"],
             "caustic_contrast": resolved["caustic_contrast"],
@@ -307,10 +313,7 @@ def _build_phase1_assets(
             "absorption_density": resolved["absorption_density"],
             "splice_apply_absorption": resolved["splice_apply_absorption"],
             "surface_height_img": images["surface_height_img"],
-            "tile_world_xy": resolved["tile_world_xy"],
-            "offshore_fade_start_m": resolved["offshore_fade_start_m"],
-            "offshore_fade_end_m": resolved["offshore_fade_end_m"],
-        }
+        })
         need_full = bool(
             (splice_existing and floor_proj_en)
             or resolved["receiver_collection"] is not None

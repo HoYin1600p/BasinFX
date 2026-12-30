@@ -435,6 +435,15 @@ class HOY_OT_detach_water_caustic_rig(bpy.types.Operator):
             return {"CANCELLED"}
 
 
+def _resolve_mesh_target(operator, context, error_msg: str):
+    props = context.scene.hoy_water_caustics
+    target = props.water_object or context.active_object
+    if target is None or target.type != "MESH":
+        operator.report({"ERROR"}, error_msg)
+        return props, None
+    return props, target
+
+
 class HOY_OT_build_gn_ripple_rig(bpy.types.Operator):
     bl_idname = "hoy_water.build_gn_ripple_rig"
     bl_label = "Build GN Ripple Rig"
@@ -442,10 +451,10 @@ class HOY_OT_build_gn_ripple_rig(bpy.types.Operator):
     bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        props = context.scene.hoy_water_caustics
-        target = props.water_object or context.active_object
-        if target is None or target.type != "MESH":
-            self.report({"ERROR"}, "Select a valid Mesh object for the GN ripple rig.")
+        _props, target = _resolve_mesh_target(
+            self, context, "Select a valid Mesh object for the GN ripple rig."
+        )
+        if target is None:
             return {"CANCELLED"}
         try:
             mod = gn_ripples.build_gn_ripple_rig(target)
@@ -463,10 +472,10 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
     bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        props = context.scene.hoy_water_caustics
-        target = props.water_object or context.active_object
-        if target is None or target.type != "MESH":
-            self.report({"ERROR"}, "Select a valid Water mesh object for the GN spray rig.")
+        props, target = _resolve_mesh_target(
+            self, context, "Select a valid Water mesh object for the GN spray rig."
+        )
+        if target is None:
             return {"CANCELLED"}
         try:
             if context.view_layer is not None:
