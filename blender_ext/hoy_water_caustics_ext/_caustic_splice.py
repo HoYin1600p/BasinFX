@@ -1245,8 +1245,8 @@ def splice_caustics_into_material(
                         existing_grp[own_mod.KEY_WATER_OWNER_OBJ] = prev_owner
                     elif own_mod.KEY_WATER_OWNER_OBJ in existing_grp:
                         del existing_grp[own_mod.KEY_WATER_OWNER_OBJ]
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("Failed rolling back splice action on material '%s': %s", mat.name, exc)
         if had_mat_rig_id:
             mat[own_mod.KEY_MAT_SPLICE_RIG_ID] = prev_mat_rig_id
         elif own_mod.KEY_MAT_SPLICE_RIG_ID in mat:
@@ -2258,13 +2258,13 @@ def apply_receiver_splices(
         for mat in reversed(modified_mats):
             try:
                 unsplice_caustics_from_material(mat, rig_id=rig_id, owner_obj=water_obj, check_owner=True)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("Failed unsplicing material '%s' during rollback: %s", mat.name, exc)
         for obj, s_idx, copied in reversed(created_copies):
             try:
                 _restore_single_slot_copy(obj, s_idx, copied, rig_id, water_obj)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("Failed restoring isolated copy on '%s' during rollback: %s", obj.name, exc)
         raise
 
     if journal_out is not None:
