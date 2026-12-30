@@ -107,14 +107,13 @@ def gaussian_blur_2d(image: np.ndarray, sigma_px: float, mode: str) -> np.ndarra
     """Apply separable Gaussian blur with wrap (periodic) or edge (bounded) padding."""
     if mode not in VALID_MODES:
         raise ConfigValidationError(f"mode must be one of {VALID_MODES} (got {mode!r}).")
-    if isinstance(sigma_px, bool) or not isinstance(sigma_px, (int, float)) or not math.isfinite(float(sigma_px)):
+    if isinstance(sigma_px, bool) or not isinstance(sigma_px, (int, float)):
         raise ConfigValidationError(f"sigma_px must be a finite number (got {sigma_px!r}).")
     sigma = float(sigma_px)
-    if sigma < 0.0:
-        raise ConfigValidationError(f"sigma_px must be >= 0.0 (got {sigma}).")
+    if not math.isfinite(sigma) or sigma < 0.0:
+        raise ConfigValidationError(f"sigma_px must be finite and >= 0.0 (got {sigma_px!r}).")
     if image.ndim not in (2, 3):
         raise ConfigValidationError(f"image must be 2D or 3D (got shape {image.shape}).")
-
     if sigma == 0.0:
         return image.copy()
 
@@ -124,14 +123,13 @@ def gaussian_blur_2d(image: np.ndarray, sigma_px: float, mode: str) -> np.ndarra
     kernel /= float(np.sum(kernel))
     pad_mode = "wrap" if mode == "periodic" else "edge"
 
-    if image.ndim == 2:
-        tmp = _convolve_1d_axis(image.astype(np.float64, copy=False), kernel, axis=1, pad_mode=pad_mode)
-        out = _convolve_1d_axis(tmp, kernel, axis=0, pad_mode=pad_mode)
-        return out.astype(image.dtype, copy=False)
-
-    out_3d = np.empty(image.shape, dtype=np.float64)
-    for ch in range(image.shape[2]):
-        plane = image[:, :, ch].astype(np.float64, copy=False)
-        tmp = _convolve_1d_axis(plane, kernel, axis=1, pad_mode=pad_mode)
-        out_3d[:, :, ch] = _convolve_1d_axis(tmp, kernel, axis=0, pad_mode=pad_mode)
-    return out_3d.astype(image.dtype, copy=False)
+    planes = [image] if image.ndim == 2 else [image[:, :, ch] for ch in range(image.shape[2])]
+    blurred = [
+        _convolve_1d_axis(
+            _convolve_1d_axis(pl.astype(np.float64, copy=False), kernel, axis=1, pad_mode=pad_mode),
+            kernel, axis=0, pad_mode=pad_mode,
+        )
+        for pl in planes
+    ]
+    out = blurred[0] if image.ndim == 2 else np.stack(blurred, axis=2)
+    return out.astype(image.dtype, copy=False)

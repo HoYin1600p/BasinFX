@@ -464,19 +464,35 @@ class _GNBuilder:
         self.lk(set_mat.outputs["Geometry"], dst.inputs["Geometry"])
 
 
-def _init_managed_droplet_gn_tree(obj_name: str, group_kind: str):
-    """Create a managed GeometryNodeTree with standard Geometry/Droplet Scale sockets and scene time."""
-    ng = bpy.data.node_groups.new(f"HoY_GN_{obj_name}", "GeometryNodeTree")
+def _init_managed_gn_tree(
+    ng_name: str,
+    group_kind: str,
+    float_inputs: tuple[tuple[str, float], ...],
+    *,
+    core_managed: bool = False,
+):
+    """Create a managed GeometryNodeTree with Geometry I/O, float inputs, and scene time."""
+    ng = bpy.data.node_groups.new(ng_name, "GeometryNodeTree")
     ng[KEY_MANAGED_NG] = True
+    if core_managed:
+        ng[KEY_CORE_MANAGED_NG] = True
     ng[KEY_CORE_GROUP_KIND] = group_kind
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-    ng.interface.new_socket("Droplet Scale", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
+    for sock_name, default_val in float_inputs:
+        ng.interface.new_socket(
+            sock_name, in_out="INPUT", socket_type="NodeSocketFloat"
+        ).default_value = float(default_val)
     ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     gb = _GNBuilder(ng)
     src = gb.n("NodeGroupInput")
     dst = gb.n("NodeGroupOutput")
     sec = gb.n("GeometryNodeInputSceneTime").outputs["Seconds"]
     return ng, gb, src, dst, sec
+
+
+def _init_managed_droplet_gn_tree(obj_name: str, group_kind: str):
+    """Create a managed GeometryNodeTree with standard Geometry/Droplet Scale sockets and scene time."""
+    return _init_managed_gn_tree(f"HoY_GN_{obj_name}", group_kind, (("Droplet Scale", 1.0),))
 
 
 def _create_managed_water_glass_foam_base(

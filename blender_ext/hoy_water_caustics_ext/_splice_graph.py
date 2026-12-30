@@ -314,51 +314,21 @@ def _build_beer_lambert_branch(
     absorption_density: float,
     splice_apply_absorption: bool,
 ):
-    sigma_node = ng.nodes.new("ShaderNodeCombineXYZ")
-    sigma_node.name = sn.NODE_ABSORPTION_RGB
-    sigma_node.label = "Absorption RGB"
-    sigma_node.location = (-440, -760)
-    sigma_node.inputs["X"].default_value = float(absorption_rgb[0])
-    sigma_node.inputs["Y"].default_value = float(absorption_rgb[1])
-    sigma_node.inputs["Z"].default_value = float(absorption_rgb[2])
+    from ._water_materials import _build_beer_lambert_attenuation
 
-    rho_node = ng.nodes.new("ShaderNodeValue")
-    rho_node.name = sn.NODE_ABSORPTION_DENSITY
-    rho_node.label = "Absorption Density"
-    rho_node.location = (-440, -900)
-    rho_node.outputs[0].default_value = float(absorption_density) if splice_apply_absorption else 0.0
-
-    neg_rho = sn._new_math(ng, "MULTIPLY", location=(-260, -900))
-    neg_rho.inputs[1].default_value = -1.0
-    ng.links.new(rho_node.outputs[0], neg_rho.inputs[0])
-
-    neg_rho_d = sn._new_math(ng, "MULTIPLY", location=(-80, -780))
-    ng.links.new(neg_rho.outputs["Value"], neg_rho_d.inputs[0])
-    ng.links.new(d_eff_sock, neg_rho_d.inputs[1])
-
-    att_vec = ng.nodes.new("ShaderNodeVectorMath")
-    att_vec.operation = "SCALE"
-    att_vec.location = (80, -780)
-    ng.links.new(sigma_node.outputs["Vector"], att_vec.inputs[0])
-    ng.links.new(neg_rho_d.outputs["Value"], att_vec.inputs["Scale"])
-
-    sep_att = ng.nodes.new("ShaderNodeSeparateXYZ")
-    sep_att.location = (240, -780)
-    ng.links.new(att_vec.outputs["Vector"], sep_att.inputs["Vector"])
-
-    comb_t = ng.nodes.new("ShaderNodeCombineXYZ")
-    comb_t.location = (560, -780)
-    for idx, ch in enumerate(("X", "Y", "Z")):
-        exp_nd = sn._new_math(ng, "EXPONENT", location=(400, -680 - idx * 100))
-        ng.links.new(sep_att.outputs[ch], exp_nd.inputs[0])
-        ng.links.new(exp_nd.outputs["Value"], comb_t.inputs[ch])
+    comb_t_sock = _build_beer_lambert_attenuation(
+        ng, sn, d_eff_sock,
+        absorption_rgb=absorption_rgb,
+        absorption_density=float(absorption_density) if splice_apply_absorption else 0.0,
+        loc_offset=(380.0, -320.0),
+    )
 
     abs_mix = sn._new_mix_rgba(ng, location=(760, -560), clamp_factor=True)
     abs_mix.blend_type = "MULTIPLY"
     abs_mix.clamp_result = False
     sn._sock_by_name_type(abs_mix.inputs, "Factor", "VALUE").default_value = 1.0
     ng.links.new(base_color_sock, sn._sock_by_name_type(abs_mix.inputs, "A", "RGBA"))
-    ng.links.new(comb_t.outputs["Vector"], sn._sock_by_name_type(abs_mix.inputs, "B", "RGBA"))
+    ng.links.new(comb_t_sock, sn._sock_by_name_type(abs_mix.inputs, "B", "RGBA"))
     return sn._sock_by_name_type(abs_mix.outputs, "Result", "RGBA")
 
 
@@ -825,40 +795,13 @@ def _strip_impact_foam_wrappers(nt) -> None:
 def _build_water_displacement_branch(
     mat, nt, out, sn, comb_uv, w_spatial_sock, *, height_img, ext, start_frame, num_frames, is_loop
 ):
-    mat.displacement_method = "DISPLACEMENT"
-    tex_h = nt.nodes.new("ShaderNodeTexImage")
-    tex_h.location = (-60, -640)
-    tex_h.image = height_img
-    tex_h.extension = ext
-    tex_h.interpolation = "Linear"
-    sn.configure_image_user(
-        tex_h.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop
+    from ._water_materials import _build_water_height_displacement
+
+    disp_sock = _build_water_height_displacement(
+        mat, nt, sn, comb_uv, w_spatial_sock,
+        height_img=height_img, ext=ext, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop,
+        loc_offset=(-80.0, -400.0),
     )
-    nt.links.new(comb_uv.outputs["Vector"], tex_h.inputs["Vector"])
-
-    sep_h = nt.nodes.new("ShaderNodeSeparateXYZ")
-    sep_h.location = (180, -640)
-    nt.links.new(tex_h.outputs["Color"], sep_h.inputs["Vector"])
-
-    eta_sock = sep_h.outputs["X"]
-    if w_spatial_sock is not None:
-        eta_w = sn._new_math(nt, "MULTIPLY", location=(340, -640))
-        nt.links.new(eta_sock, eta_w.inputs[0])
-        nt.links.new(w_spatial_sock, eta_w.inputs[1])
-        eta_sock = eta_w.outputs["Value"]
-
-    disp_vec = nt.nodes.new("ShaderNodeCombineXYZ")
-    disp_vec.location = (500, -640)
-    disp_vec.inputs["X"].default_value = 0.0
-    disp_vec.inputs["Y"].default_value = 0.0
-    nt.links.new(eta_sock, disp_vec.inputs["Z"])
-
-    disp = nt.nodes.new("ShaderNodeVectorDisplacement")
-    disp.space = "WORLD"
-    disp.location = (660, -640)
-    disp.inputs["Midlevel"].default_value = 0.0
-    disp.inputs["Scale"].default_value = 1.0
-    nt.links.new(disp_vec.outputs["Vector"], disp.inputs["Vector"])
 
     out_disp = out.inputs.get("Displacement")
     if out_disp is None:
@@ -869,33 +812,23 @@ def _build_water_displacement_branch(
         add_d.operation = "ADD"
         add_d.location = (820, -640)
         nt.links.new(prev_d, add_d.inputs[0])
-        nt.links.new(disp.outputs["Displacement"], add_d.inputs[1])
+        nt.links.new(disp_sock, add_d.inputs[1])
         nt.links.new(add_d.outputs["Vector"], out_disp)
     else:
-        nt.links.new(disp.outputs["Displacement"], out_disp)
+        nt.links.new(disp_sock, out_disp)
 
 
 def _build_water_normal_branch(
     nt, geo, sn, comb_uv, w_spatial_sock, *, normal_img, ext, start_frame, num_frames, is_loop, water_normal_blend
 ):
     from . import _caustic_splice as cs_mod
+    from ._water_materials import _build_water_normal_map_node
 
-    tex_n = nt.nodes.new("ShaderNodeTexImage")
-    tex_n.location = (-60, -400)
-    tex_n.image = normal_img
-    tex_n.extension = ext
-    tex_n.interpolation = "Linear"
-    sn.configure_image_user(
-        tex_n.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop
+    nmap_sock = _build_water_normal_map_node(
+        nt, sn, comb_uv,
+        normal_img=normal_img, ext=ext, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop,
+        tex_loc=(-60, -400), nmap_loc=(180, -400),
     )
-    nt.links.new(comb_uv.outputs["Vector"], tex_n.inputs["Vector"])
-
-    nmap = nt.nodes.new("ShaderNodeNormalMap")
-    nmap.space = "WORLD"
-    nmap.location = (180, -400)
-    nmap.inputs["Strength"].default_value = 1.0
-    nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
-    nmap_sock = nmap.outputs["Normal"]
 
     if w_spatial_sock is not None:
         wn = sn._new_math(nt, "MULTIPLY", location=(380, -520), clamp=True)

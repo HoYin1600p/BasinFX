@@ -12,8 +12,6 @@ from ._fountain_common import (
     _MAX_IMPACT_SPOTS,
     _MAX_SUBDIV_FACES,
     _MAX_TOTAL_SPLASH_DROPLETS,
-    KEY_CORE_GROUP_KIND,
-    KEY_CORE_MANAGED_NG,
     KEY_FOAM_PARAMS_JSON,
     KEY_FOAM_SPLICED_MAT,
     KEY_IMPACT_RIPPLES_MOD,
@@ -27,6 +25,7 @@ from ._fountain_common import (
     _find_managed_impact_subdiv,
     _GNBuilder,
     _init_managed_droplet_gn_tree,
+    _init_managed_gn_tree,
     _is_managed_impact_ripples_mod,
     _is_managed_impact_subdiv_mod,
     _is_obj_live,
@@ -173,21 +172,13 @@ def _build_water_impact_ripples_ng(
     old = bpy.data.node_groups.get(ng_name)
     if old is not None and old.users == 0 and bool(old.get(KEY_MANAGED_NG)):
         bpy.data.node_groups.remove(old)
-    ng = bpy.data.node_groups.new(ng_name, "GeometryNodeTree")
-    ng[KEY_MANAGED_NG] = True
-    ng[KEY_CORE_MANAGED_NG] = True
-    ng[KEY_CORE_GROUP_KIND] = "impact_ripples"
-
-    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-    for sock_name in ("Ripple Scale", "Crater Scale", "Foam Scale"):
-        ng.interface.new_socket(sock_name, in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
-    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-
-    gb = _GNBuilder(ng)
+    ng, gb, src, dst, sec = _init_managed_gn_tree(
+        ng_name,
+        "impact_ripples",
+        (("Ripple Scale", 1.0), ("Crater Scale", 1.0), ("Foam Scale", 1.0)),
+        core_managed=True,
+    )
     n, lk, mop, mr = gb.n, gb.lk, gb.mop, gb.mr
-    src = n("NodeGroupInput")
-    dst = n("NodeGroupOutput")
-    sec = n("GeometryNodeInputSceneTime").outputs["Seconds"]
 
     inv_mat, _wpos, sep = gb.world_pos_nodes()
     px, py = sep.outputs["X"], sep.outputs["Y"]

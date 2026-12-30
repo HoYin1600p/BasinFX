@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
-from typing import Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 from ._manifest import loads_strict_json
 
@@ -114,30 +114,29 @@ def solve_arc_length_u_cut(
     return t_cut / max(1e-9, t_end), total_len
 
 
-def _rising_crossing_time(z0: float, vz0: float, z_target: float, g: float) -> float:
-    """Return non-negative rising-branch time when z0 + vz0*t - 0.5*g*t^2 crosses z_target upward."""
+def _ballistic_crossing_time(z0: float, vz0: float, z_target: float, g: float, *, falling: bool) -> float:
     disc = vz0 * vz0 + 2.0 * g * (z0 - z_target)
     if disc < 0.0:
         raise ValueError(
             f"Ballistic arc peak does not reach z={z_target:.3f} m (z0={z0:.3f}, vz0={vz0:.3f})."
         )
-    t_cross = (vz0 - math.sqrt(disc)) / g
-    return max(0.0, t_cross)
+    root = math.sqrt(disc)
+    t_cross = (vz0 + root) / g if falling else (vz0 - root) / g
+    if falling and t_cross <= 0.0:
+        raise ValueError(
+            f"Ballistic arc crossing time must be positive (got {t_cross:.4f}s for z_target={z_target:.3f})."
+        )
+    return t_cross if falling else max(0.0, t_cross)
+
+
+def _rising_crossing_time(z0: float, vz0: float, z_target: float, g: float) -> float:
+    """Return non-negative rising-branch time when z0 + vz0*t - 0.5*g*t^2 crosses z_target upward."""
+    return _ballistic_crossing_time(z0, vz0, z_target, g, falling=False)
 
 
 def _falling_crossing_time(z0: float, vz0: float, z_target: float, g: float) -> float:
     """Return positive falling-branch time when z0 + vz0*t - 0.5*g*t^2 crosses z_target."""
-    disc = vz0 * vz0 + 2.0 * g * (z0 - z_target)
-    if disc < 0.0:
-        raise ValueError(
-            f"Ballistic arc peak does not reach z={z_target:.3f} m (z0={z0:.3f}, vz0={vz0:.3f})."
-        )
-    t_cross = (vz0 + math.sqrt(disc)) / g
-    if t_cross <= 0.0:
-        raise ValueError(
-            f"Ballistic arc crossing time must be positive (got {t_cross:.4f}s for z_target={z_target:.3f})."
-        )
-    return t_cross
+    return _ballistic_crossing_time(z0, vz0, z_target, g, falling=True)
 
 
 def compute_fountain_arc_specs(

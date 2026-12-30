@@ -269,6 +269,24 @@ class EmitterSchedule:
         if mean_val != 0.0:
             a_out -= scale * mean_val
 
+    def _local_disk_mask(
+        self,
+        cx: float,
+        cy: float,
+        r_m: float,
+        x_1d: np.ndarray,
+        y_1d: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        col_idx, dx_1d = _local_axis_indices(cx, r_m, x_1d, self._dx, self._domain, self._mode, is_y=False)
+        row_idx, dy_1d = _local_axis_indices(cy, r_m, y_1d, self._dx, self._domain, self._mode, is_y=True)
+        if col_idx.size == 0 or row_idx.size == 0:
+            return None
+        rad = np.hypot(dy_1d[:, None], dx_1d[None, :])
+        mask = rad < r_m
+        if not np.any(mask):
+            return None
+        return row_idx, col_idx, dx_1d, dy_1d, rad, mask
+
     def _eval_jet_inplace(
         self,
         t_mid: float,
@@ -280,14 +298,10 @@ class EmitterSchedule:
         if drive == 0.0:
             return
         r_m = self._jet_radius
-        col_idx, dx_1d = _local_axis_indices(self._jet_x, r_m, x_1d, self._dx, self._domain, self._mode, is_y=False)
-        row_idx, dy_1d = _local_axis_indices(self._jet_y, r_m, y_1d, self._dx, self._domain, self._mode, is_y=True)
-        if col_idx.size == 0 or row_idx.size == 0:
+        hit = self._local_disk_mask(self._jet_x, self._jet_y, r_m, x_1d, y_1d)
+        if hit is None:
             return
-        rad = np.hypot(dy_1d[:, None], dx_1d[None, :])
-        mask = rad < r_m
-        if not np.any(mask):
-            return
+        row_idx, col_idx, _dx_1d, _dy_1d, rad, mask = hit
         bell = np.zeros_like(rad, dtype=np.float64)
         bell[mask] = 0.5 * (1.0 + np.cos((math.pi / r_m) * rad[mask]))
         self._add_zero_mean_patch(a_out, row_idx, col_idx, bell, drive)
@@ -343,14 +357,10 @@ class EmitterSchedule:
             wy = _wrap_signed(wy, self._domain)
 
         r_m = self._wake_radius
-        col_idx, dx_1d = _local_axis_indices(wx, r_m, x_1d, self._dx, self._domain, self._mode, is_y=False)
-        row_idx, dy_1d = _local_axis_indices(wy, r_m, y_1d, self._dx, self._domain, self._mode, is_y=True)
-        if col_idx.size == 0 or row_idx.size == 0:
+        hit = self._local_disk_mask(wx, wy, r_m, x_1d, y_1d)
+        if hit is None:
             return
-        rad = np.hypot(dy_1d[:, None], dx_1d[None, :])
-        mask = rad < r_m
-        if not np.any(mask):
-            return
+        row_idx, col_idx, dx_1d, dy_1d, rad, mask = hit
         proj = (dx_1d[None, :] * ux + dy_1d[:, None] * uy) / r_m
         dipole = np.zeros_like(rad, dtype=np.float64)
         dipole[mask] = proj[mask] * 0.5 * (1.0 + np.cos((math.pi / r_m) * rad[mask]))

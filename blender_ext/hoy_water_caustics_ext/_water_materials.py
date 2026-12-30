@@ -130,6 +130,139 @@ def _build_water_foam_coat(
     return foam_bsdf, mix_foam.outputs["Shader"]
 
 
+def _build_water_height_displacement(
+    mat,
+    nt,
+    sn,
+    comb_uv,
+    fade_sock,
+    *,
+    height_img,
+    ext: str,
+    start_frame: int,
+    num_frames: int,
+    is_loop: bool,
+    loc_offset: tuple[float, float] = (0.0, 0.0),
+):
+    ox, oy = loc_offset
+    mat.displacement_method = "DISPLACEMENT"
+    tex_h = nt.nodes.new("ShaderNodeTexImage")
+    tex_h.location = (20 + ox, -240 + oy)
+    tex_h.image = height_img
+    tex_h.extension = ext
+    tex_h.interpolation = "Linear"
+    sn.configure_image_user(tex_h.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
+    nt.links.new(comb_uv.outputs["Vector"], tex_h.inputs["Vector"])
+
+    sep_h = nt.nodes.new("ShaderNodeSeparateXYZ")
+    sep_h.location = (300 + ox, -240 + oy)
+    nt.links.new(tex_h.outputs["Color"], sep_h.inputs["Vector"])
+
+    eta_sock = sep_h.outputs["X"]
+    if fade_sock is not None:
+        eta_f = sn._new_math(nt, "MULTIPLY", location=(390 + ox, -240 + oy))
+        nt.links.new(eta_sock, eta_f.inputs[0])
+        nt.links.new(fade_sock, eta_f.inputs[1])
+        eta_sock = eta_f.outputs["Value"]
+
+    disp_vec = nt.nodes.new("ShaderNodeCombineXYZ")
+    disp_vec.location = (460 + ox, -240 + oy)
+    disp_vec.inputs["X"].default_value = 0.0
+    disp_vec.inputs["Y"].default_value = 0.0
+    nt.links.new(eta_sock, disp_vec.inputs["Z"])
+
+    disp = nt.nodes.new("ShaderNodeVectorDisplacement")
+    disp.space = "WORLD"
+    disp.location = (620 + ox, -220 + oy)
+    disp.inputs["Midlevel"].default_value = 0.0
+    disp.inputs["Scale"].default_value = 1.0
+    nt.links.new(disp_vec.outputs["Vector"], disp.inputs["Vector"])
+    return disp.outputs["Displacement"]
+
+
+def _build_water_normal_map_node(
+    nt,
+    sn,
+    comb_uv,
+    *,
+    normal_img,
+    ext: str,
+    start_frame: int,
+    num_frames: int,
+    is_loop: bool,
+    tex_loc: tuple[float, float],
+    nmap_loc: tuple[float, float],
+    strength_sock=None,
+):
+    tex_n = nt.nodes.new("ShaderNodeTexImage")
+    tex_n.location = tex_loc
+    tex_n.image = normal_img
+    tex_n.extension = ext
+    tex_n.interpolation = "Linear"
+    sn.configure_image_user(tex_n.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
+    nt.links.new(comb_uv.outputs["Vector"], tex_n.inputs["Vector"])
+
+    nmap = nt.nodes.new("ShaderNodeNormalMap")
+    nmap.space = "WORLD"
+    nmap.location = nmap_loc
+    if strength_sock is not None:
+        nt.links.new(strength_sock, nmap.inputs["Strength"])
+    else:
+        nmap.inputs["Strength"].default_value = 1.0
+    nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
+    return nmap.outputs["Normal"]
+
+
+def _build_beer_lambert_attenuation(
+    nt,
+    sn,
+    d_eff_sock,
+    *,
+    absorption_rgb: tuple[float, float, float],
+    absorption_density: float,
+    loc_offset: tuple[float, float] = (0.0, 0.0),
+):
+    ox, oy = loc_offset
+    sigma_node = nt.nodes.new("ShaderNodeCombineXYZ")
+    sigma_node.name = sn.NODE_ABSORPTION_RGB
+    sigma_node.label = "Absorption RGB"
+    sigma_node.location = (-820 + ox, -440 + oy)
+    sigma_node.inputs["X"].default_value = float(absorption_rgb[0])
+    sigma_node.inputs["Y"].default_value = float(absorption_rgb[1])
+    sigma_node.inputs["Z"].default_value = float(absorption_rgb[2])
+
+    rho_node = nt.nodes.new("ShaderNodeValue")
+    rho_node.name = sn.NODE_ABSORPTION_DENSITY
+    rho_node.label = "Absorption Density"
+    rho_node.location = (-820 + ox, -580 + oy)
+    rho_node.outputs[0].default_value = float(absorption_density)
+
+    neg_rho = sn._new_math(nt, "MULTIPLY", location=(-640 + ox, -580 + oy))
+    neg_rho.inputs[1].default_value = -1.0
+    nt.links.new(rho_node.outputs[0], neg_rho.inputs[0])
+    neg_rho_d = sn._new_math(nt, "MULTIPLY", location=(-480 + ox, -440 + oy))
+    nt.links.new(neg_rho.outputs["Value"], neg_rho_d.inputs[0])
+    nt.links.new(d_eff_sock, neg_rho_d.inputs[1])
+
+    att_vec = nt.nodes.new("ShaderNodeVectorMath")
+    att_vec.operation = "SCALE"
+    att_vec.location = (-320 + ox, -440 + oy)
+    nt.links.new(sigma_node.outputs["Vector"], att_vec.inputs[0])
+    nt.links.new(neg_rho_d.outputs["Value"], att_vec.inputs["Scale"])
+
+    sep_att = nt.nodes.new("ShaderNodeSeparateXYZ")
+    sep_att.location = (-160 + ox, -440 + oy)
+    nt.links.new(att_vec.outputs["Vector"], sep_att.inputs["Vector"])
+
+    comb_t = nt.nodes.new("ShaderNodeCombineXYZ")
+    comb_t.location = (180 + ox, -440 + oy)
+    for idx, ch in enumerate(("X", "Y", "Z")):
+        exp_nd = sn._new_math(nt, "EXPONENT", location=(ox, -340 + oy - idx * 100))
+        nt.links.new(sep_att.outputs[ch], exp_nd.inputs[0])
+        nt.links.new(exp_nd.outputs["Value"], comb_t.inputs[ch])
+    return comb_t.outputs["Vector"]
+
+
 def _wire_water_surface_detail(
     mat,
     nt,
@@ -149,61 +282,22 @@ def _wire_water_surface_detail(
     is_loop: bool,
 ) -> None:
     if use_true_displacement:
-        mat.displacement_method = "DISPLACEMENT"
-        tex_h = nt.nodes.new("ShaderNodeTexImage")
-        tex_h.location = (20, -240)
-        tex_h.image = height_img
-        tex_h.extension = ext
-        tex_h.interpolation = "Linear"
-        sn.configure_image_user(tex_h.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
-        nt.links.new(comb_uv.outputs["Vector"], tex_h.inputs["Vector"])
-
-        sep_h = nt.nodes.new("ShaderNodeSeparateXYZ")
-        sep_h.location = (300, -240)
-        nt.links.new(tex_h.outputs["Color"], sep_h.inputs["Vector"])
-
-        eta_sock = sep_h.outputs["X"]
-        if fade_sock is not None:
-            eta_f = sn._new_math(nt, "MULTIPLY", location=(390, -240))
-            nt.links.new(eta_sock, eta_f.inputs[0])
-            nt.links.new(fade_sock, eta_f.inputs[1])
-            eta_sock = eta_f.outputs["Value"]
-
-        disp_vec = nt.nodes.new("ShaderNodeCombineXYZ")
-        disp_vec.location = (460, -240)
-        disp_vec.inputs["X"].default_value = 0.0
-        disp_vec.inputs["Y"].default_value = 0.0
-        nt.links.new(eta_sock, disp_vec.inputs["Z"])
-
-        disp = nt.nodes.new("ShaderNodeVectorDisplacement")
-        disp.space = "WORLD"
-        disp.location = (620, -220)
-        disp.inputs["Midlevel"].default_value = 0.0
-        disp.inputs["Scale"].default_value = 1.0
-        nt.links.new(disp_vec.outputs["Vector"], disp.inputs["Vector"])
-        nt.links.new(disp.outputs["Displacement"], out.inputs["Displacement"])
+        disp_sock = _build_water_height_displacement(
+            mat, nt, sn, comb_uv, fade_sock,
+            height_img=height_img, ext=ext, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop,
+        )
+        nt.links.new(disp_sock, out.inputs["Displacement"])
         return
 
     mat.displacement_method = "BUMP"
-    tex_n = nt.nodes.new("ShaderNodeTexImage")
-    tex_n.location = (-20, -20)
-    tex_n.image = normal_img
-    tex_n.extension = ext
-    tex_n.interpolation = "Linear"
-    sn.configure_image_user(tex_n.image_user, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop)
-    nt.links.new(comb_uv.outputs["Vector"], tex_n.inputs["Vector"])
-
-    nmap = nt.nodes.new("ShaderNodeNormalMap")
-    nmap.space = "WORLD"
-    nmap.location = (200, -20)
-    if fade_sock is not None:
-        nt.links.new(fade_sock, nmap.inputs["Strength"])
-    else:
-        nmap.inputs["Strength"].default_value = 1.0
-    nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
-    nt.links.new(nmap.outputs["Normal"], base_bsdf.inputs["Normal"])
+    nmap_sock = _build_water_normal_map_node(
+        nt, sn, comb_uv,
+        normal_img=normal_img, ext=ext, start_frame=start_frame, num_frames=num_frames, is_loop=is_loop,
+        tex_loc=(-20, -20), nmap_loc=(200, -20), strength_sock=fade_sock,
+    )
+    nt.links.new(nmap_sock, base_bsdf.inputs["Normal"])
     if foam_bsdf is not None:
-        nt.links.new(nmap.outputs["Normal"], foam_bsdf.inputs["Normal"])
+        nt.links.new(nmap_sock, foam_bsdf.inputs["Normal"])
 
 
 def _build_shadow_bypass_nodes(
@@ -430,43 +524,10 @@ def _build_floor_depth_and_absorption(
         nt.links.new(fade_sock, d_f.inputs[1])
         d_eff_sock = d_f.outputs["Value"]
 
-    sigma_node = nt.nodes.new("ShaderNodeCombineXYZ")
-    sigma_node.name = sn.NODE_ABSORPTION_RGB
-    sigma_node.label = "Absorption RGB"
-    sigma_node.location = (-820, -440)
-    sigma_node.inputs["X"].default_value = float(absorption_rgb[0])
-    sigma_node.inputs["Y"].default_value = float(absorption_rgb[1])
-    sigma_node.inputs["Z"].default_value = float(absorption_rgb[2])
-
-    rho_node = nt.nodes.new("ShaderNodeValue")
-    rho_node.name = sn.NODE_ABSORPTION_DENSITY
-    rho_node.label = "Absorption Density"
-    rho_node.location = (-820, -580)
-    rho_node.outputs[0].default_value = float(absorption_density)
-
-    neg_rho = sn._new_math(nt, "MULTIPLY", location=(-640, -580))
-    neg_rho.inputs[1].default_value = -1.0
-    nt.links.new(rho_node.outputs[0], neg_rho.inputs[0])
-    neg_rho_d = sn._new_math(nt, "MULTIPLY", location=(-480, -440))
-    nt.links.new(neg_rho.outputs["Value"], neg_rho_d.inputs[0])
-    nt.links.new(d_eff_sock, neg_rho_d.inputs[1])
-
-    att_vec = nt.nodes.new("ShaderNodeVectorMath")
-    att_vec.operation = "SCALE"
-    att_vec.location = (-320, -440)
-    nt.links.new(sigma_node.outputs["Vector"], att_vec.inputs[0])
-    nt.links.new(neg_rho_d.outputs["Value"], att_vec.inputs["Scale"])
-
-    sep_att = nt.nodes.new("ShaderNodeSeparateXYZ")
-    sep_att.location = (-160, -440)
-    nt.links.new(att_vec.outputs["Vector"], sep_att.inputs["Vector"])
-
-    comb_t = nt.nodes.new("ShaderNodeCombineXYZ")
-    comb_t.location = (180, -440)
-    for idx, ch in enumerate(("X", "Y", "Z")):
-        exp_nd = sn._new_math(nt, "EXPONENT", location=(0, -340 - idx * 100))
-        nt.links.new(sep_att.outputs[ch], exp_nd.inputs[0])
-        nt.links.new(exp_nd.outputs["Value"], comb_t.inputs[ch])
+    comb_t_sock = _build_beer_lambert_attenuation(
+        nt, sn, d_eff_sock,
+        absorption_rgb=absorption_rgb, absorption_density=absorption_density,
+    )
 
     base_node = nt.nodes.new("ShaderNodeRGB")
     base_node.location = (180, -240)
@@ -475,7 +536,7 @@ def _build_floor_depth_and_absorption(
     base_att.operation = "MULTIPLY"
     base_att.location = (400, -300)
     nt.links.new(base_node.outputs[0], base_att.inputs[0])
-    nt.links.new(comb_t.outputs["Vector"], base_att.inputs[1])
+    nt.links.new(comb_t_sock, base_att.inputs[1])
     return z_surf_sock, d_node, base_att
 
 

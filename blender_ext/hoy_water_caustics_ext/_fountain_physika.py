@@ -10,8 +10,6 @@ import bpy
 
 from . import _core_bridge
 from ._fountain_common import (
-    KEY_CORE_GROUP_KIND,
-    KEY_MANAGED_NG,
     KEY_MANAGED_OWNER,
     KEY_MANAGED_RIG_KIND,
     KEY_PHYS_BREAKUP_MOD,
@@ -20,7 +18,7 @@ from ._fountain_common import (
     _find_input_socket_id,
     _find_managed_physika_breakup,
     _find_or_recover_managed_physika_breakup,
-    _GNBuilder,
+    _init_managed_gn_tree,
     _is_managed_physika_mod,
     _is_obj_live,
     _make_droplet_mat,
@@ -50,19 +48,13 @@ def _attach_physika_surface_breakup_gn(
     delete_old_ng: bool = True,
 ):
     """Attach/replace world-space HoY_GN_PhysikaBreakup (stage new node tree before swapping)."""
-    ng = bpy.data.node_groups.new(f"HoY_GN_PhysikaBreakup_{obj.name}", "GeometryNodeTree")
-    ng[KEY_MANAGED_NG] = True
-    ng[KEY_CORE_GROUP_KIND] = "physika_breakup"
+    ng, gb, src, dst, sec = _init_managed_gn_tree(
+        f"HoY_GN_PhysikaBreakup_{obj.name}",
+        "physika_breakup",
+        (("Erode Threshold", float(erode_threshold)),),
+    )
     try:
-        ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-        ng.interface.new_socket("Erode Threshold", in_out="INPUT", socket_type="NodeSocketFloat").default_value = float(erode_threshold)
-        ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-
-        gb = _GNBuilder(ng)
         n, lk, mop, mr = gb.n, gb.lk, gb.mop, gb.mr
-        src = n("NodeGroupInput")
-        dst = n("NodeGroupOutput")
-        sec = n("GeometryNodeInputSceneTime").outputs["Seconds"]
 
         inv_mat, wpos, sep = gb.world_pos_nodes()
         dx = mop("SUBTRACT", sep.outputs["X"], float(origin_xy[0]))

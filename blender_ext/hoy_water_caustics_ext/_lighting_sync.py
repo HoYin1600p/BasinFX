@@ -160,6 +160,12 @@ def _compute_caustic_shift_xy(
     return float(t0.x * inv_neg_tz), float(t0.y * inv_neg_tz)
 
 
+def _sun_from_sky_node(sky_node) -> tuple[Vector, float, bool]:
+    elev_deg = math.degrees(float(getattr(sky_node, "sun_elevation", 0.0)))
+    rot_deg = math.degrees(float(getattr(sky_node, "sun_rotation", 0.0)))
+    return _sun_dir_from_angles(elev_deg, rot_deg), elev_deg, False
+
+
 def _resolve_sync_sun_state(
     scene,
     target_waters: list,
@@ -199,15 +205,11 @@ def _resolve_sync_sun_state(
         sky_node = _find_active_world_sky_node(scene)
         if sky_node is None:
             return None, None, True
-        elev_deg = math.degrees(float(getattr(sky_node, "sun_elevation", 0.0)))
-        rot_deg = math.degrees(float(getattr(sky_node, "sun_rotation", 0.0)))
-        return _sun_dir_from_angles(elev_deg, rot_deg), elev_deg, False
+        return _sun_from_sky_node(sky_node)
 
     sky_node = _find_active_world_sky_node(scene)
     if sky_node is not None:
-        elev_deg = math.degrees(float(getattr(sky_node, "sun_elevation", 0.0)))
-        rot_deg = math.degrees(float(getattr(sky_node, "sun_rotation", 0.0)))
-        return _sun_dir_from_angles(elev_deg, rot_deg), elev_deg, False
+        return _sun_from_sky_node(sky_node)
 
     if props is not None and hasattr(props, "sun_dir"):
         sd = props.sun_dir
@@ -242,19 +244,17 @@ def _resolve_sync_preset_and_strength(
     base_day = 1.0 if day_strength is None else float(day_strength)
     base_golden = 1.0 if golden_strength is None else float(golden_strength)
     if eff_preset == "NIGHT":
-        eff_strength = 0.0
-        eff_mix = 0.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
+        eff_strength, default_mix = 0.0, 0.0
     elif eff_preset == "GOLDEN":
         twilight_ramp = (
             _smoothstep(0.5, 4.0, elev_deg)
             if (preset_u == "AUTO" and elev_deg is not None)
             else 1.0
         )
-        eff_strength = base_golden * twilight_ramp
-        eff_mix = 1.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
+        eff_strength, default_mix = base_golden * twilight_ramp, 1.0
     else:
-        eff_strength = base_day
-        eff_mix = 0.0 if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
+        eff_strength, default_mix = base_day, 0.0
+    eff_mix = default_mix if golden_mix is None else max(0.0, min(1.0, float(golden_mix)))
     return eff_preset, eff_strength, eff_mix
 
 

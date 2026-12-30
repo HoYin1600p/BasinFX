@@ -51,7 +51,6 @@ from .config import (
     StrictJsonError,
 )
 from .foam import FoamAccumulator, FoamFrameResult
-from .output_tx import OutputTransaction
 from .solver import IncrementalWaveSimulator
 
 _log = logging.getLogger(__name__)
@@ -324,14 +323,14 @@ class BakeSession(BaseSequenceSession):
             self._init_surface_height()
 
         forbidden = [p for p in (self._bathymetry_path, self._surface_height_path, self._config_source_path) if p is not None]
-        self._tx = OutputTransaction(
+        self._init_tx_and_expected(
             self._out_dir,
-            overwrite=self._overwrite,
-            required_disk_bytes=self._resources.estimated_disk_bytes,
-            forbidden_aliases=forbidden,
+            self._overwrite,
+            forbidden,
+            include_surface_height=(self._surface_height_arr is not None),
+            include_foam=bool(self._config.foam.enabled),
             manifest_validator=validate_existing_manifest,
         )
-        self._init_common_state()
         self._sim: IncrementalWaveSimulator | None = None
         self._foam: FoamAccumulator | None = (
             FoamAccumulator(self._config, self._stepping, bathy=self._bathy_accel, surface_height_m=self._surface_height_arr)
@@ -341,12 +340,6 @@ class BakeSession(BaseSequenceSession):
         self._cur_frame: Any = None
         self._cur_foam: FoamFrameResult | None = None
         self._loop_diagnostics = None
-        self._expected_exr_names = derive_canonical_sequence_files(
-            self._config.start_frame,
-            self._config.num_frames,
-            include_surface_height=(self._surface_height_arr is not None),
-            include_foam=bool(self._config.foam.enabled),
-        )
         self._total_units = _estimate_bake_total_units(self._config, self._stepping)
 
     def _init_surface_height(self) -> None:
