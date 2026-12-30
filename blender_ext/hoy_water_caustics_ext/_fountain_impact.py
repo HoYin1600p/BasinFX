@@ -9,6 +9,9 @@ import bpy
 
 from . import _rig_ownership as own_mod
 from ._fountain_common import (
+    _MAX_IMPACT_SPOTS,
+    _MAX_SUBDIV_FACES,
+    _MAX_TOTAL_SPLASH_DROPLETS,
     KEY_CORE_GROUP_KIND,
     KEY_CORE_MANAGED_NG,
     KEY_FOAM_PARAMS_JSON,
@@ -19,13 +22,10 @@ from ._fountain_common import (
     KEY_IMPACT_SUBDIV_UID,
     KEY_MANAGED_NG,
     KEY_MANAGED_RIG_KIND,
-    _MAX_IMPACT_SPOTS,
-    _MAX_SUBDIV_FACES,
-    _MAX_TOTAL_SPLASH_DROPLETS,
-    _GNBuilder,
     _create_point_cloud_obj,
     _find_managed_impact_ripples,
     _find_managed_impact_subdiv,
+    _GNBuilder,
     _is_managed_impact_ripples_mod,
     _is_managed_impact_subdiv_mod,
     _is_obj_live,
@@ -35,7 +35,10 @@ from ._fountain_common import (
     _safe_remove_unused_ng,
     _same_mod,
 )
-from ._fountain_foam import hook_water_impact_foam_shader, unhook_water_impact_foam_shader
+from ._fountain_foam import (
+    hook_water_impact_foam_shader,
+    unhook_water_impact_foam_shader,
+)
 from ._fountain_sampling import (
     _normalize_spots,
     _project_spots_z_batch,
