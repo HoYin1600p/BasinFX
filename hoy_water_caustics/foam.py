@@ -127,6 +127,9 @@ class FoamAccumulator:
             self._shore_prox = np.zeros((r, r), dtype=np.float64)
 
         self._crest_foam = np.zeros((r, r), dtype=np.float64)
+        self._crest_has_energy: bool = False
+        self._cycle_had_injection: bool = False
+        self._warmup_skipped_subthreshold: bool = False
         self._prev_height: np.ndarray | None = None
         self._pad_buf = np.empty((r + 2, r + 2), dtype=np.float64)
         self._lap_buf = np.empty((r, r), dtype=np.float64)
@@ -192,32 +195,41 @@ class FoamAccumulator:
         crest_inj = 1.0 - np.exp(-inj_rate * self._dt_frame)
         crest_inj[~self._wet_mask] = 0.0
 
-        # Semi-Lagrangian advection down local slope (clamped to +/- 4 cells).
-        if advect_s > 0.0:
-            shift_x_cells = np.clip(
-                (-dh_dx * advect_s * self._dt_frame) / self._dx,
-                -_MAX_ADVECT_CELLS,
-                _MAX_ADVECT_CELLS,
-            )
-            shift_y_cells = np.clip(
-                (dh_dy * advect_s * self._dt_frame) / self._dx,
-                -_MAX_ADVECT_CELLS,
-                _MAX_ADVECT_CELLS,
-            )
-            src_gx = self._gx_grid - shift_x_cells
-            src_gy = self._gy_grid - shift_y_cells
-            advected = bilinear_sample_2d(
-                self._crest_foam,
-                src_gx.ravel(),
-                src_gy.ravel(),
-                self._mode,
-            ).reshape((self._r, self._r))
-        else:
-            advected = self._crest_foam
+        inj_any = bool(np.any(crest_inj > 0.0))
+        if inj_any:
+            self._cycle_had_injection = True
 
-        diffused = gaussian_blur_2d(advected, self._blur_sigma_px, self._mode)
-        self._crest_foam = np.clip(self._decay * diffused + crest_inj, 0.0, 1.0)
-        self._crest_foam[~self._wet_mask] = 0.0
+        # Exact zero-state advection/blur fast-path: identical to advecting & blurring zeros.
+        if not self._crest_has_energy and not inj_any:
+            pass
+        else:
+            # Semi-Lagrangian advection down local slope (clamped to +/- 4 cells).
+            if advect_s > 0.0:
+                shift_x_cells = np.clip(
+                    (-dh_dx * advect_s * self._dt_frame) / self._dx,
+                    -_MAX_ADVECT_CELLS,
+                    _MAX_ADVECT_CELLS,
+                )
+                shift_y_cells = np.clip(
+                    (dh_dy * advect_s * self._dt_frame) / self._dx,
+                    -_MAX_ADVECT_CELLS,
+                    _MAX_ADVECT_CELLS,
+                )
+                src_gx = self._gx_grid - shift_x_cells
+                src_gy = self._gy_grid - shift_y_cells
+                advected = bilinear_sample_2d(
+                    self._crest_foam,
+                    src_gx.ravel(),
+                    src_gy.ravel(),
+                    self._mode,
+                ).reshape((self._r, self._r))
+            else:
+                advected = self._crest_foam
+
+            diffused = gaussian_blur_2d(advected, self._blur_sigma_px, self._mode)
+            self._crest_foam = np.clip(self._decay * diffused + crest_inj, 0.0, 1.0)
+            self._crest_foam[~self._wet_mask] = 0.0
+            self._crest_has_energy = bool(np.any(self._crest_foam > 0.0))
 
         if not build_output:
             return None
@@ -326,11 +338,42 @@ class FoamAccumulator:
         """Initialize incremental ambient foam warmup cursor; returns total warmup frames."""
         use_loop = bool(self._config.loop) if loop is None else bool(loop)
         n = int(self._config.num_frames)
+        self._cycle_had_injection = False
+        self._warmup_skipped_subthreshold = False
         if n <= 0:
             self._warm_total = 0
             self._warm_step = 0
             self._warm_loop = use_loop
             return 0
+
+        # Conservative analytical upper-bound skip for a fresh ambient-only accumulator.
+        # Always seed _prev_height at the exact final warmup timestamp (T_clip or 0.0)
+        # so frame-1 vertical speed, splash, and shore agitation match full warmup bit-for-bit.
+        if (
+            schedule is not None
+            and hasattr(schedule, "ambient_foam_bounds")
+            and not self._config.has_active_forced_emitters()
+            and not self._crest_has_energy
+            and self._prev_height is None
+        ):
+            max_slope, max_concavity, _max_v = schedule.ambient_foam_bounds()
+            steep_th = float(self._foam_cfg.steepness_threshold)
+            curv_th = float(self._foam_cfg.curvature_threshold)
+            if max_slope < steep_th and max_concavity < curv_th:
+                t_end = float(n) * self._dt_frame if use_loop else 0.0
+                prev_buf = np.empty((self._r, self._r), dtype=np.float64)
+                schedule.evaluate_ambient(t_end, x_grid, y_grid, out=prev_buf)
+                self._prev_height = prev_buf
+                self._warm_schedule = None
+                self._warm_x_grid = None
+                self._warm_y_grid = None
+                self._warm_buf = None
+                self._warm_step = 0
+                self._warm_total = 0
+                self._warm_loop = use_loop
+                self._warmup_skipped_subthreshold = True
+                return 0
+
         decay_rate_frame = float(self._foam_cfg.decay_per_s) * self._dt_frame
         needed = int(math.ceil(5.0 / max(decay_rate_frame, 1e-4)))
         warm_count = min(4 * n, max(8, needed)) if use_loop else max(8, needed)
@@ -366,6 +409,25 @@ class FoamAccumulator:
             self._step_internal(self._warm_buf, build_output=False)
             self._warm_step += 1
             stepped += 1
+            # Periodic 1-cycle early exit: if a full cycle had zero crest injection and zero
+            # crest energy, all subsequent cycles are identically zero; still seed _prev_height
+            # at exact final warmup timestamp T_clip so frame-1 vertical speed matches full warmup.
+            if (
+                self._warm_loop
+                and self._warm_step >= n
+                and self._warm_step < self._warm_total
+                and not self._cycle_had_injection
+                and not self._crest_has_energy
+            ):
+                t_end = float(n) * self._dt_frame
+                self._warm_schedule.evaluate_ambient(
+                    t_end, self._warm_x_grid, self._warm_y_grid, out=self._warm_buf
+                )
+                self._prev_height = self._warm_buf.copy()
+                self._warm_step = self._warm_total
+                self._warm_schedule = None
+                self._warm_buf = None
+                return False, stepped
             if deadline is not None and self._warm_step < self._warm_total and time.perf_counter() >= deadline:
                 return True, stepped
         self._warm_schedule = None

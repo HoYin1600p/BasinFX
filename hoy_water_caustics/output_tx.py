@@ -349,7 +349,12 @@ class OutputTransaction:
         write_journal(self._journal_path, updated)
         self._journal_record = updated
 
-    def commit(self, expected_filenames: set[str]) -> None:
+    def commit(
+        self,
+        expected_filenames: set[str],
+        *,
+        pre_swap_check: Callable[[], None] | None = None,
+    ) -> None:
         """Atomically publish stage_dir -> target_dir via durable two-rename swap."""
         if not self._entered or self._closed:
             raise OutputDirectoryUnsafeError("commit() called on inactive transaction")
@@ -434,6 +439,9 @@ class OutputTransaction:
             raise OutputDirectoryUnsafeError(
                 f"Trash path appeared unexpectedly prior to commit: {self._trash_dir}"
             )
+
+        if pre_swap_check is not None:
+            pre_swap_check()
 
         # Critical two-rename publication section (catches BaseException incl. KeyboardInterrupt)
         if self._orig_target_kind == "ABSENT":

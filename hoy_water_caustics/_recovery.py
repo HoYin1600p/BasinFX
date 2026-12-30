@@ -128,6 +128,36 @@ def _is_same_or_descendant(child: Path, parent: Path) -> bool:
     return c_key.startswith(p_key)
 
 
+def paths_equal(a: Path, b: Path) -> bool:
+    """Return True if two resolved paths refer to the same location (handles case/hardlinks)."""
+    if _norm_path_key(a) == _norm_path_key(b):
+        return True
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if two paths are equal or one is an ancestor/descendant of the other."""
+    return paths_equal(a, b) or _is_same_or_descendant(a, b) or _is_same_or_descendant(b, a)
+
+
+def canonicalize_no_blocked_reparse(path: str | Path, *, label: str = "path") -> Path:
+    """Check unresolved and resolved ancestors for blocked reparse tags and return canonical Path."""
+    raw_str = os.fspath(path)
+    if not raw_str or not raw_str.strip() or "\x00" in raw_str:
+        raise OutputDirectoryUnsafeError(f"{label} is empty or invalid")
+    inspect_unresolved_ancestors(raw_str)
+    abs_str = os.path.abspath(os.path.expanduser(raw_str))
+    inspect_unresolved_ancestors(abs_str)
+    canonical = Path(abs_str).resolve(strict=False)
+    inspect_unresolved_ancestors(canonical)
+    return canonical
+
+
 def inspect_unresolved_ancestors(raw_path: str | Path) -> None:
     """Inspect every existing component of the original unresolved path from volume root down."""
     text = os.fspath(raw_path)

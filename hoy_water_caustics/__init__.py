@@ -7,10 +7,12 @@ from .caustics import (
     CausticsResult,
     ChannelRayDiagnostics,
     FrameOpticsStepper,
+    apply_soft_knee_cap,
     compute_frame_optics,
     compute_normals,
     compute_normals_and_gradients,
     decode_opengl_normal,
+    effective_caustics_blur_px,
     encode_opengl_normal,
     gaussian_blur_2d,
     prepare_bathymetry,
@@ -18,6 +20,9 @@ from .caustics import (
     trace_bathymetry_dda,
 )
 from .config import (
+    CAUSTICS_MAX_PEAK_MIN,
+    CAUSTICS_MAX_PEAK_WARN_LOW,
+    CAUSTICS_PEAK_WARN_THRESHOLD,
     DEFAULT_MAX_DISK_BYTES,
     DEFAULT_MAX_RAM_BYTES,
     MAX_COURANT,
@@ -28,6 +33,7 @@ from .config import (
     MAX_RAYS_PER_CHUNK,
     MAX_SUBSTEPS,
     MAX_SUBSTEPS_PER_UNIT,
+    MIN_SUN_ELEVATION_DEG,
     VALID_BIT_DEPTHS,
     VALID_COMPRESSIONS,
     VALID_MODES,
@@ -55,6 +61,8 @@ from .config import (
     config_from_dict,
     config_to_dict,
     count_available_spectrum_modes,
+    sky_angles_from_sun_dir,
+    sun_dir_from_sky_angles,
 )
 from .emitters import EmitterSchedule
 from .foam import (
@@ -82,7 +90,7 @@ from .solver import (
     simulate_height_frames,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -110,12 +118,18 @@ __all__ = [
     "VERIFY_FILES_PER_UNIT",
     "DEFAULT_MAX_DISK_BYTES",
     "DEFAULT_MAX_RAM_BYTES",
+    "MIN_SUN_ELEVATION_DEG",
+    "CAUSTICS_MAX_PEAK_MIN",
+    "CAUSTICS_MAX_PEAK_WARN_LOW",
+    "CAUSTICS_PEAK_WARN_THRESHOLD",
     "VALID_MODES",
     "VALID_BIT_DEPTHS",
     "VALID_COMPRESSIONS",
     "SIM_PHASES",
     # Config
     "count_available_spectrum_modes",
+    "sun_dir_from_sky_angles",
+    "sky_angles_from_sun_dir",
     "InitialSpectrumConfig",
     "EmitterRainConfig",
     "EmitterJetConfig",
@@ -159,6 +173,8 @@ __all__ = [
     "refract_snell",
     "trace_bathymetry_dda",
     "gaussian_blur_2d",
+    "effective_caustics_blur_px",
+    "apply_soft_knee_cap",
     "FrameOpticsStepper",
     "compute_frame_optics",
 ]

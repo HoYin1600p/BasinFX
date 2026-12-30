@@ -176,6 +176,19 @@ class EmitterSchedule:
     def realized_rain_events(self) -> int:
         return self._realized_rain_events
 
+    def ambient_foam_bounds(self) -> tuple[float, float, float]:
+        """Return conservative triangle-inequality bounds (max_slope, max_concavity, max_vert_speed)."""
+        spec = self._spectrum
+        if not getattr(spec, "_enabled", False) or spec.num_modes == 0:
+            return (0.0, 0.0, 0.0)
+        abs_amp = np.abs(spec.amp)
+        kx = spec.kx
+        ky = spec.ky
+        max_slope = float(np.sum(np.hypot(kx, ky) * abs_amp))
+        max_concavity = float(np.sum((kx * kx + ky * ky) * abs_amp))
+        max_vert_speed = float(np.sum(np.abs(spec.omega) * abs_amp))
+        return (max_slope, max_concavity, max_vert_speed)
+
     def initial_pde_state(
         self,
         x_grid: np.ndarray,

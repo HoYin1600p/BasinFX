@@ -47,6 +47,71 @@ def _resolve_blend_path(raw_path: str, *, label: str) -> Path:
     return Path(bpy.path.abspath(text))
 
 
+def _resolve_custom_center_xy(props) -> tuple[float, float] | None:
+    if not bool(props.use_custom_center_xy):
+        return None
+    vec = props.domain_center_xy
+    cx = float(vec[0])
+    cy = float(vec[1])
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        raise ValueError(f"domain_center_xy must contain finite floats (got {vec!r}).")
+    return (cx, cy)
+
+
+def _warn_if_bake_center_mismatch(
+    operator,
+    props,
+    manifest: dict,
+    cx: float,
+    cy: float,
+    *,
+    water_obj=None,
+    label: str = "Domain",
+) -> bool:
+    obj = water_obj if water_obj is not None else getattr(props, "water_object", None)
+    if obj is None:
+        return False
+    bake_gen = obj.get("hoy_water_bake_gen_id")
+    bake_cxy = obj.get("hoy_water_bake_center_xy")
+    manifest_gen = str(manifest.get("generation_id", ""))
+    if (
+        not manifest_gen
+        or bake_gen != manifest_gen
+        or bake_cxy is None
+        or len(bake_cxy) != 2
+    ):
+        return False
+    try:
+        bx, by = float(bake_cxy[0]), float(bake_cxy[1])
+        cx_f, cy_f = float(cx), float(cy)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(bx) and math.isfinite(by) and math.isfinite(cx_f) and math.isfinite(cy_f)):
+        return False
+    if math.hypot(cx_f - bx, cy_f - by) > 1e-3:
+        operator.report(
+            {"WARNING"},
+            f"{label} center ({cx_f:.3f}, {cy_f:.3f}) differs from bake center "
+            f"({bx:.3f}, {by:.3f}) for generation {manifest_gen[:8]}.",
+        )
+        return True
+    return False
+
+
+def _resolve_caustics_max_peak(props, cfg_mod) -> float | None:
+    raw = float(props.caustics_max_peak)
+    if not math.isfinite(raw):
+        raise cfg_mod.ConfigValidationError(f"caustics_max_peak must be finite (got {raw!r}).")
+    if raw == 0.0:
+        return None
+    min_peak = float(getattr(cfg_mod, "CAUSTICS_MAX_PEAK_MIN", 1.5))
+    if raw < min_peak:
+        raise cfg_mod.ConfigValidationError(
+            f"caustics_max_peak must be 0.0 (disabled) or >= {min_peak} (got {raw})."
+        )
+    return raw
+
+
 def _build_simulation_config(props):
     cfg_mod = _core_bridge.load_config_module()
     exr_mod = _core_bridge.load_exr_io_module()
@@ -106,6 +171,8 @@ def _build_simulation_config(props):
         blur_px=float(props.blur_px),
         bit_depth=str(props.bit_depth),
         compression=str(props.compression),
+        caustics_max_peak=_resolve_caustics_max_peak(props, cfg_mod),
+        grazing_blur_scale=bool(props.grazing_blur_scale),
         max_ram_bytes=int(props.max_ram_mb) * 1024 * 1024,
         initial_spectrum=cfg_mod.InitialSpectrumConfig(
             enabled=bool(props.spectrum_enabled),
@@ -146,10 +213,24 @@ def _build_simulation_config(props):
     )
 
 
-def _finalize_bake_result(scene, out_dir: Path, manifest: dict) -> None:
+def _finalize_bake_result(
+    scene,
+    out_dir: Path,
+    manifest: dict,
+    *,
+    baked_water_obj=None,
+    baked_center_xy: tuple[float, float] | None = None,
+) -> None:
     props = scene.hoy_water_caustics
     props.last_manifest_path = str((out_dir / "manifest.json").resolve())
-    props.last_generation_id = str(manifest.get("generation_id", ""))
+    gen_id = str(manifest.get("generation_id", ""))
+    props.last_generation_id = gen_id
+    if baked_water_obj is not None and baked_center_xy is not None:
+        baked_water_obj["hoy_water_bake_gen_id"] = gen_id
+        baked_water_obj["hoy_water_bake_center_xy"] = [
+            float(baked_center_xy[0]),
+            float(baked_center_xy[1]),
+        ]
     fps_val = float(manifest.get("config", {}).get("fps", props.fps))
     _apply_scene_fps(scene, fps_val)
     shader_nodes.reload_managed_sequence_images()
@@ -254,6 +335,24 @@ def _load_manifest_for_rig(props) -> tuple[dict, Path]:
     return data, m_path.parent
 
 
+def _load_secondary_manifest_for_rig(props) -> tuple[dict, Path, Path] | tuple[None, None, None]:
+    raw_sec = str(props.secondary_output_dir).strip()
+    if not raw_sec:
+        return None, None, None
+    sec_dir = _resolve_blend_path(raw_sec, label="Secondary Output Dir")
+    sec_manifest_path = sec_dir / "manifest.json"
+    if not sec_manifest_path.is_file():
+        raise FileNotFoundError(f"Secondary manifest not found: {sec_manifest_path}")
+    cfg_mod = _core_bridge.load_config_module()
+    manifest_mod = _core_bridge.load_core_submodule("_manifest")
+    sec_data = manifest_mod.read_and_validate_manifest_file(sec_manifest_path)
+    cfg_mod.config_from_dict(sec_data["config"])
+    sec_files = sec_data["files"]
+    sec_sf = int(sec_files["start_frame"])
+    sec_c_first = sec_dir / (sec_files["caustics_pattern"] % sec_sf)
+    return sec_data, sec_dir, sec_c_first
+
+
 class HOY_OT_bake_water_caustics(bpy.types.Operator):
     bl_idname = "hoy_water.bake_sequence"
     bl_label = "Bake Water Caustics"
@@ -277,6 +376,9 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
         surface_height_path = None
         temp_surf_dir: Path | None = None
         exr_mod = _core_bridge.load_exr_io_module()
+        custom_center_xy = _resolve_custom_center_xy(props)
+        baked_center_xy: tuple[float, float] | None = custom_center_xy
+        baked_water_obj = props.water_object if (props.water_object is not None and props.water_object.type == "MESH") else None
         try:
             if str(props.surface_height_path).strip():
                 surface_height_path = _resolve_blend_path(
@@ -284,17 +386,18 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
                 )
             elif (
                 bool(props.auto_sample_water_surface)
-                and props.water_object is not None
-                and props.water_object.type == "MESH"
+                and baked_water_obj is not None
             ):
                 deps = context.evaluated_depsgraph_get()
-                z_offsets, _cx, _cy, _zw, is_non_planar = shader_nodes.sample_mesh_surface_height(
-                    props.water_object,
+                z_offsets, sampled_cx, sampled_cy, _zw, is_non_planar = shader_nodes.sample_mesh_surface_height(
+                    baked_water_obj,
                     resolution=int(props.resolution),
                     domain_size_m=float(props.domain_size_m),
                     mode=str(props.mode),
+                    center_xy=custom_center_xy,
                     depsgraph=deps,
                 )
+                baked_center_xy = (float(sampled_cx), float(sampled_cy))
                 if is_non_planar:
                     temp_surf_dir = Path(tempfile.mkdtemp(prefix="hoy_wc_surf_"))
                     surface_height_path = temp_surf_dir / "surface_height.exr"
@@ -304,6 +407,9 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
                         bit_depth="float32",
                         compression=str(props.compression),
                     )
+            elif baked_water_obj is not None and custom_center_xy is None:
+                c_x, c_y, _z_w = shader_nodes.resolve_domain_center_and_z(baked_water_obj)
+                baked_center_xy = (float(c_x), float(c_y))
             config = _build_simulation_config(props)
             session = exr_mod.BakeSession(
                 config,
@@ -312,7 +418,7 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
                 bathymetry_path=bathy_path,
                 surface_height_path=surface_height_path,
             )
-            return session, out_dir, temp_surf_dir
+            return session, out_dir, temp_surf_dir, baked_water_obj, baked_center_xy
         except BaseException:
             if temp_surf_dir is not None:
                 shutil.rmtree(temp_surf_dir, ignore_errors=True)
@@ -320,7 +426,7 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
 
     def execute(self, context):
         try:
-            session, out_dir, temp_surf_dir = self._prepare_session(context)
+            session, out_dir, temp_surf_dir, baked_water_obj, baked_center_xy = self._prepare_session(context)
         except Exception as exc:  # noqa: BLE001
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -334,7 +440,13 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
         }
         try:
             manifest = session.run_all()
-            _finalize_bake_result(context.scene, out_dir, manifest)
+            _finalize_bake_result(
+                context.scene,
+                out_dir,
+                manifest,
+                baked_water_obj=baked_water_obj,
+                baked_center_xy=baked_center_xy,
+            )
             for w in session.warnings:
                 self.report({"WARNING"}, w)
             self.report(
@@ -351,7 +463,7 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
     def invoke(self, context, event):
         del event
         try:
-            session, out_dir, temp_surf_dir = self._prepare_session(context)
+            session, out_dir, temp_surf_dir, baked_water_obj, baked_center_xy = self._prepare_session(context)
         except Exception as exc:  # noqa: BLE001
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -367,6 +479,8 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
             "progress_started": False,
             "out_dir": out_dir,
             "temp_surf_dir": temp_surf_dir,
+            "baked_water_obj": baked_water_obj,
+            "baked_center_xy": baked_center_xy,
             "timer_fn": timer_fn,
             "done": False,
             "busy": False,
@@ -446,7 +560,13 @@ class HOY_OT_bake_water_caustics(bpy.types.Operator):
 
             if state == "COMPLETE" and session.result_manifest is not None:
                 target_scene = entry.get("scene") or context.scene
-                _finalize_bake_result(target_scene, entry["out_dir"], session.result_manifest)
+                _finalize_bake_result(
+                    target_scene,
+                    entry["out_dir"],
+                    session.result_manifest,
+                    baked_water_obj=entry.get("baked_water_obj"),
+                    baked_center_xy=entry.get("baked_center_xy"),
+                )
                 self.report(
                     {"INFO"},
                     f"Baked {session.result_manifest['files']['num_frames']} frames "
@@ -499,6 +619,8 @@ class HOY_OT_apply_water_caustic_rig(bpy.types.Operator):
             if context.view_layer is not None:
                 context.view_layer.update()
             manifest, seq_dir = _load_manifest_for_rig(props)
+            sec_manifest, sec_seq_dir, sec_c_first = _load_secondary_manifest_for_rig(props)
+            custom_center_xy = _resolve_custom_center_xy(props)
             files = manifest["files"]
             cfg = manifest["config"]
             start_frame = int(files["start_frame"])
@@ -552,13 +674,44 @@ class HOY_OT_apply_water_caustic_rig(bpy.types.Operator):
                 apply_h3_cycles_preset=bool(props.apply_h3_cycles_preset),
                 manifest=manifest,
                 seq_dir=seq_dir,
+                splice_into_existing_material=bool(props.splice_into_existing_material),
+                splice_apply_absorption=bool(props.splice_apply_absorption),
+                splice_into_existing_water=bool(props.splice_into_existing_water),
+                water_normal_blend=float(props.water_normal_blend),
+                water_shader_style=str(props.water_shader_style),
+                center_xy=custom_center_xy,
+                tile_world_xy=bool(props.tile_world_xy),
+                offshore_fade_start_m=float(props.offshore_fade_start_m),
+                offshore_fade_end_m=float(props.offshore_fade_end_m),
+                receiver_collection=props.receiver_collection,
+                secondary_caustics_pattern_first=sec_c_first,
+                secondary_manifest=sec_manifest,
+                secondary_seq_dir=sec_seq_dir,
+                caustic_golden_mix=float(props.caustic_golden_mix),
+                caustic_contrast=float(props.caustic_contrast),
+                caustic_camera_max_peak=float(props.caustic_camera_max_peak),
+                fix_open_sheet_normals=bool(props.auto_fix_open_water_normals),
+            )
+            cx, cy, _zw = shader_nodes.resolve_domain_center_and_z(
+                water_obj, center_xy=custom_center_xy
+            )
+            _warn_if_bake_center_mismatch(
+                self,
+                props,
+                manifest,
+                cx,
+                cy,
+                water_obj=water_obj,
+                label="Rig domain",
             )
             for w in res["warnings"]:
                 self.report({"WARNING"}, w)
-            self.report(
-                {"INFO"},
-                f"Applied rig '{res['rig_id'][:8]}' ({res['effective_projection_mode']}).",
-            )
+            spliced_cnt = int(res.get("spliced_materials_count", 0))
+            msg = f"Applied rig '{res['rig_id'][:8]}' ({res['effective_projection_mode']}"
+            if spliced_cnt > 0:
+                msg += f", spliced={spliced_cnt}"
+            msg += ")."
+            self.report({"INFO"}, msg)
             return {"FINISHED"}
         except Exception as exc:  # noqa: BLE001
             self.report({"ERROR"}, str(exc))
@@ -594,7 +747,7 @@ class HOY_OT_detach_water_caustic_rig(bpy.types.Operator):
                 {"INFO"},
                 f"Detached/reconciled: floors={stats['floors_restored']}, "
                 f"waters={stats['waters_restored']}, gobos={stats['gobos_removed']}, "
-                f"suns={stats['suns_reconciled']}.",
+                f"suns={stats['suns_reconciled']}, unspliced={stats.get('materials_unspliced', 0)}.",
             )
             return {"FINISHED"}
         except Exception as exc:  # noqa: BLE001
@@ -661,8 +814,20 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
             start_frame = int(files["start_frame"])
             num_frames = int(files["num_frames"])
             foam_first = seq_dir / (files["foam_pattern"] % start_frame)
-            # Pre-validate spray ownership before resolving rig IDs or reloading foam images.
-            gn_ripples.resolve_spray_modifier_for_rebuild(target)
+            # Pre-validate spray ownership and candidate budget before resolving rig IDs or reloading foam images.
+            existing_spray_mod = gn_ripples.resolve_spray_modifier_for_rebuild(target)
+            custom_center_xy = _resolve_custom_center_xy(props)
+            cx, cy, _zw = shader_nodes.resolve_domain_center_and_z(
+                target, center_xy=custom_center_xy
+            )
+            gn_ripples.validate_spray_refresh_budget(
+                target,
+                existing_spray_mod,
+                cx=cx,
+                cy=cy,
+                offshore_fade_end_m=float(props.offshore_fade_end_m),
+                spray_density=float(props.spray_density),
+            )
             rig_id, was_dup = own_mod.resolve_water_rig_id(target)
             if was_dup:
                 self.report(
@@ -680,7 +845,6 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
                 owner_obj=target,
             )
 
-            cx, cy, _zw = shader_nodes._world_domain_center_and_z(target)
             mod = gn_ripples.build_gn_spray_rig(
                 target,
                 foam_img=foam_img,
@@ -695,6 +859,17 @@ class HOY_OT_build_gn_spray_rig(bpy.types.Operator):
                 spray_threshold=float(props.spray_threshold),
                 launch_speed=float(props.spray_launch_speed),
                 droplet_radius=float(props.spray_droplet_radius),
+                offshore_fade_end_m=float(props.offshore_fade_end_m),
+                tile_world_xy=bool(props.tile_world_xy),
+            )
+            _warn_if_bake_center_mismatch(
+                self,
+                props,
+                manifest,
+                cx,
+                cy,
+                water_obj=target,
+                label="Spray domain",
             )
             if max_splash is not None and max_splash < float(props.spray_threshold):
                 self.report(
@@ -746,6 +921,10 @@ class HOY_OT_apply_water_preset(bpy.types.Operator):
             props.dispersion_delta = float(cfg.dispersion_delta)
             props.sun_dir = tuple(float(c) for c in cfg.sun_dir)
             props.blur_px = float(cfg.blur_px)
+            props.caustics_max_peak = (
+                0.0 if cfg.caustics_max_peak is None else float(cfg.caustics_max_peak)
+            )
+            props.grazing_blur_scale = bool(cfg.grazing_blur_scale)
             props.bit_depth = str(cfg.bit_depth)
             props.compression = str(cfg.compression)
 
@@ -1046,6 +1225,88 @@ class HOY_OT_clear_fountain_contact_rigs(bpy.types.Operator):
             return {"CANCELLED"}
 
 
+class HOY_OT_sync_lighting_preset(bpy.types.Operator):
+    bl_idname = "hoy_water.sync_lighting_preset"
+    bl_label = "Sync Lighting Preset"
+    bl_description = "Synchronize managed caustic rig controls and gobos to the selected lighting preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.hoy_water_caustics
+        try:
+            preset_mode = str(props.lighting_preset_mode).upper()
+            raw_mix = float(props.caustic_golden_mix)
+            if preset_mode in ("DAY", "NIGHT"):
+                eff_mix_arg = None
+            elif preset_mode == "GOLDEN":
+                eff_mix_arg = raw_mix if raw_mix > 0.0 else None
+            else:  # AUTO
+                eff_mix_arg = raw_mix if (0.0 < raw_mix < 1.0) else None
+
+            res = shader_nodes.sync_caustic_lighting_controls(
+                context.scene,
+                preset=preset_mode,
+                water_obj=props.water_object,
+                sun_obj=props.sun_object,
+                day_strength=float(props.caustic_strength),
+                golden_strength=float(props.caustic_strength),
+                golden_mix=eff_mix_arg,
+                contrast=float(props.caustic_contrast),
+                camera_max_peak=float(props.caustic_camera_max_peak),
+            )
+            props.caustic_golden_mix = float(res["golden_mix"])
+            for w in res.get("warnings", ()):
+                self.report({"WARNING"}, w)
+            self.report(
+                {"INFO"},
+                f"Synced lighting preset '{res['effective_preset']}' "
+                f"(rigs={res['updated_rigs']}, strength={res['caustic_strength']:.2f}, "
+                f"golden_mix={res['golden_mix']:.2f}).",
+            )
+            return {"FINISHED"}
+        except Exception as exc:  # noqa: BLE001
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class HOY_OT_fix_water_normals(bpy.types.Operator):
+    bl_idname = "hoy_water.fix_water_normals"
+    bl_label = "Fix Water Normals"
+    bl_description = "Flip downward-facing open-sheet water mesh components so normals point toward +Z"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        props = context.scene.hoy_water_caustics
+        water_obj = props.water_object or context.active_object
+        if water_obj is None or water_obj.type != "MESH":
+            self.report({"ERROR"}, "Select a valid Water mesh object.")
+            return {"CANCELLED"}
+        try:
+            res = shader_nodes.ensure_open_water_upward_normals(water_obj, fix=True)
+            if res.get("warning"):
+                self.report({"WARNING"}, res["warning"])
+            flipped = int(res.get("flipped_polygons", 0))
+            if flipped > 0:
+                self.report(
+                    {"INFO"},
+                    f"Flipped {flipped} polygon(s) on '{water_obj.name}' to face +Z.",
+                )
+            elif res.get("is_open_sheet"):
+                self.report(
+                    {"INFO"},
+                    f"Open water sheet '{water_obj.name}' normals already face +Z.",
+                )
+            else:
+                self.report(
+                    {"INFO"},
+                    f"Mesh '{water_obj.name}' has no downward-facing open-sheet components.",
+                )
+            return {"FINISHED"}
+        except Exception as exc:  # noqa: BLE001
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
 CLASSES = (
     HOY_OT_apply_water_preset,
     HOY_OT_bake_water_caustics,
@@ -1053,6 +1314,8 @@ CLASSES = (
     HOY_OT_detach_water_caustic_rig,
     HOY_OT_build_gn_ripple_rig,
     HOY_OT_build_gn_spray_rig,
+    HOY_OT_sync_lighting_preset,
+    HOY_OT_fix_water_normals,
     HOY_OT_apply_impact_contact_rig,
     HOY_OT_build_fountain_stream_rig,
     HOY_OT_fit_physika_breakup_rig,

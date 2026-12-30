@@ -33,6 +33,8 @@ __all__ = [
     "refract_snell",
     "trace_bathymetry_dda",
     "gaussian_blur_2d",
+    "effective_caustics_blur_px",
+    "apply_soft_knee_cap",
     "FrameOpticsStepper",
     "compute_frame_optics",
 ]
@@ -62,6 +64,8 @@ class ChannelRayDiagnostics:
     escaped_ray_fraction: float
     unconverged_ray_fraction: float
     bathymetry_max_residual_m: float
+    soft_knee_lift_alpha: float = 0.0
+    soft_knee_residual_energy: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,8 @@ class CausticsResult:
     max_unconverged_ray_fraction: float
     bathymetry_max_residual_m: float
     channels: tuple[ChannelRayDiagnostics, ChannelRayDiagnostics, ChannelRayDiagnostics]
+    soft_knee_lift_alpha: float = 0.0
+    soft_knee_residual_energy: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -289,6 +295,81 @@ def trace_bathymetry_dda(
     while cursor.step(max_dda_steps + 1):
         pass
     return cursor.results()
+
+
+def effective_caustics_blur_px(config: SimulationConfig) -> float:
+    """Return effective Gaussian splat blur sigma (px), optionally scaled at grazing sun angles."""
+    base_blur = float(config.blur_px)
+    if not config.grazing_blur_scale or base_blur <= 0.0:
+        return base_blur
+    _sx, _sy, sz = config.normalized_sun_dir()
+    scale = math.sqrt(max(1.0, math.sin(math.radians(45.0)) / max(abs(sz), 0.05)))
+    return min(16.0, base_blur * scale)
+
+
+def apply_soft_knee_cap(
+    plane: np.ndarray,
+    cap: float,
+    *,
+    preserve_mean: bool = False,
+    wet_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float]:
+    """Apply C1 rational soft-knee HDR peak compression to a non-negative caustic plane.
+
+    Returns ``(capped_f64, soft_knee_lift_alpha, residual_energy)``.
+    Knee onset is ``K = max(1.0, 0.75 * M)`` with headroom ``H = M - K``.
+    When ``preserve_mean=True`` on a fully-wet field with ``mean(z) < 1.0 < M``,
+    applies the exact closed-form convex lift ``y = z + ((1 - mu_z)/(M - mu_z)) * (M - z)``
+    and clips to ``[0.0, M]``.
+    """
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)):
+        raise ConfigValidationError(
+            f"caustics soft-knee cap must be a finite number (got {type(cap).__name__})."
+        )
+    m = float(cap)
+    if not math.isfinite(m) or m <= 1.0:
+        raise ConfigValidationError(
+            f"caustics soft-knee cap must be finite and > 1.0 (got {cap!r})."
+        )
+
+    x = np.maximum(np.asarray(plane, dtype=np.float64), 0.0)
+    mask: np.ndarray | None = None
+    fully_wet = True
+    if wet_mask is not None:
+        mask = np.asarray(wet_mask, dtype=bool)
+        if mask.shape != x.shape:
+            raise ConfigValidationError(
+                f"wet_mask shape {mask.shape} does not match plane shape {x.shape}."
+            )
+        x = np.where(mask, x, 0.0)
+        fully_wet = bool(np.all(mask))
+
+    k = max(1.0, 0.75 * m)
+    h = m - k
+    excess = np.maximum(x - k, 0.0)
+    z = np.where(x <= k, x, k + h * (excess / (excess + h)))
+    if mask is not None:
+        z = np.where(mask, z, 0.0)
+
+    lift_alpha = 0.0
+    residual_energy = 0.0
+    if preserve_mean and fully_wet:
+        mu_z = float(np.mean(z, dtype=np.float64))
+        if mu_z < 1.0 < m:
+            alpha = (1.0 - mu_z) / (m - mu_z)
+            y = z + alpha * (m - z)
+            y = np.clip(y, 0.0, m)
+            lift_alpha = float(alpha)
+            residual_energy = float(1.0 - float(np.mean(y, dtype=np.float64)))
+        else:
+            y = np.clip(z, 0.0, m)
+            if mu_z > 1.0:
+                residual_energy = float(1.0 - float(np.mean(y, dtype=np.float64)))
+    else:
+        y = np.clip(z, 0.0, m)
+        if mask is not None:
+            y = np.where(mask, y, 0.0)
+    return y, lift_alpha, residual_energy
 
 
 # ---------------------------------------------------------------------------
@@ -689,12 +770,15 @@ class FrameOpticsStepper:
         caustics_rgb = np.empty((r, r, 3), dtype=np.float32)
         channel_diags: list[ChannelRayDiagnostics] = []
 
+        blur_sigma = effective_caustics_blur_px(self._config)
+        cap = self._config.caustics_max_peak
+
         if self._identical_iors:
             # RGB IOR-offset dispersion disabled: trace once and replicate channel 0 to 1 and 2.
             plane = self._accum[0]
             plane[~self._wet_mask] = 0.0
             raw_mean = float(np.mean(plane))
-            blurred = gaussian_blur_2d(plane, self._config.blur_px, self._mode)
+            blurred = gaussian_blur_2d(plane, blur_sigma, self._mode)
             blurred[~self._wet_mask] = 0.0
             mean_after_blur = float(np.mean(blurred))
 
@@ -703,6 +787,18 @@ class FrameOpticsStepper:
                 blurred *= gain
             else:
                 gain = 1.0
+
+            lift_alpha = 0.0
+            residual_energy = 0.0
+            if cap is not None:
+                blurred, lift_alpha, residual_energy = apply_soft_knee_cap(
+                    blurred,
+                    cap,
+                    preserve_mean=(
+                        self._mode == "periodic" and self._fully_wet and mean_after_blur > 1e-12
+                    ),
+                    wet_mask=self._wet_mask,
+                )
 
             ch0_f32 = np.maximum(blurred, 0.0).astype(np.float32)
             for ch in range(3):
@@ -719,6 +815,8 @@ class FrameOpticsStepper:
                         escaped_ray_fraction=float(self._escaped_count[0]) / total_rays,
                         unconverged_ray_fraction=float(self._unconverged_count[0]) / total_rays,
                         bathymetry_max_residual_m=float(self._max_residual[0]),
+                        soft_knee_lift_alpha=lift_alpha,
+                        soft_knee_residual_energy=residual_energy,
                     )
                 )
         else:
@@ -726,7 +824,7 @@ class FrameOpticsStepper:
                 plane = self._accum[ch]
                 plane[~self._wet_mask] = 0.0
                 raw_mean = float(np.mean(plane))
-                blurred = gaussian_blur_2d(plane, self._config.blur_px, self._mode)
+                blurred = gaussian_blur_2d(plane, blur_sigma, self._mode)
                 blurred[~self._wet_mask] = 0.0
                 mean_after_blur = float(np.mean(blurred))
 
@@ -735,6 +833,18 @@ class FrameOpticsStepper:
                     blurred *= gain
                 else:
                     gain = 1.0
+
+                lift_alpha = 0.0
+                residual_energy = 0.0
+                if cap is not None:
+                    blurred, lift_alpha, residual_energy = apply_soft_knee_cap(
+                        blurred,
+                        cap,
+                        preserve_mean=(
+                            self._mode == "periodic" and self._fully_wet and mean_after_blur > 1e-12
+                        ),
+                        wet_mask=self._wet_mask,
+                    )
 
                 caustics_rgb[..., ch] = np.maximum(blurred, 0.0).astype(np.float32)
 
@@ -750,6 +860,8 @@ class FrameOpticsStepper:
                         escaped_ray_fraction=float(self._escaped_count[ch]) / total_rays,
                         unconverged_ray_fraction=float(self._unconverged_count[ch]) / total_rays,
                         bathymetry_max_residual_m=float(self._max_residual[ch]),
+                        soft_knee_lift_alpha=lift_alpha,
+                        soft_knee_residual_energy=residual_energy,
                     )
                 )
 
@@ -761,6 +873,8 @@ class FrameOpticsStepper:
 
         raw_mean_avg = float(sum(c.raw_mean_irradiance for c in ch_tuple) / 3.0)
         gain_avg = float(sum(c.normalization_gain for c in ch_tuple) / 3.0)
+        lift_alpha_avg = float(sum(c.soft_knee_lift_alpha for c in ch_tuple) / 3.0)
+        residual_energy_avg = float(sum(c.soft_knee_residual_energy for c in ch_tuple) / 3.0)
         mean_irr = float(np.mean(caustics_rgb, dtype=np.float64))
         min_irr = float(np.min(caustics_rgb))
         max_irr = float(np.max(caustics_rgb))
@@ -795,6 +909,8 @@ class FrameOpticsStepper:
             max_unconverged_ray_fraction=max(c.unconverged_ray_fraction for c in ch_tuple),
             bathymetry_max_residual_m=max(c.bathymetry_max_residual_m for c in ch_tuple),
             channels=ch_tuple,
+            soft_knee_lift_alpha=lift_alpha_avg,
+            soft_knee_residual_energy=residual_energy_avg,
         )
 
 

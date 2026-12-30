@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 __all__ = [
     "WaterCausticsError",
@@ -29,10 +29,16 @@ __all__ = [
     "VERIFY_FILES_PER_UNIT",
     "DEFAULT_MAX_DISK_BYTES",
     "DEFAULT_MAX_RAM_BYTES",
+    "MIN_SUN_ELEVATION_DEG",
+    "CAUSTICS_MAX_PEAK_MIN",
+    "CAUSTICS_MAX_PEAK_WARN_LOW",
+    "CAUSTICS_PEAK_WARN_THRESHOLD",
     "VALID_MODES",
     "VALID_BIT_DEPTHS",
     "VALID_COMPRESSIONS",
     "count_available_spectrum_modes",
+    "sun_dir_from_sky_angles",
+    "sky_angles_from_sun_dir",
     "InitialSpectrumConfig",
     "EmitterRainConfig",
     "EmitterJetConfig",
@@ -125,6 +131,10 @@ _MAX_SEED: int = (1 << 63) - 1
 _MIN_IOR: float = 1.0
 _MAX_IOR: float = 2.5
 _MIN_SUN_NEG_Z: float = -0.05
+MIN_SUN_ELEVATION_DEG: float = math.degrees(math.asin(0.05))
+CAUSTICS_MAX_PEAK_MIN: float = 1.5
+CAUSTICS_MAX_PEAK_WARN_LOW: float = 4.0
+CAUSTICS_PEAK_WARN_THRESHOLD: float = 25.0
 _MIN_DDA_STEPS: int = 64
 _RAM_OVERHEAD_BYTES: int = 32 * (1024 ** 2)
 _DISK_OVERHEAD_BYTES: int = 262_144
@@ -187,6 +197,69 @@ def _require_mapping_keys(name: str, data: Mapping[str, Any], allowed: frozenset
     unknown = sorted(k for k in data.keys() if not isinstance(k, str) or k not in allowed)
     if unknown:
         raise ConfigValidationError(f"Unknown key(s) in {name}: {unknown}.")
+
+
+def sun_dir_from_sky_angles(
+    elevation_deg: float,
+    rotation_deg: float = 0.0,
+) -> tuple[float, float, float]:
+    """Convert Cycles SkyTexture angles (degrees) into downward unit light travel vector.
+
+    Matches Blender 5.2 ``ShaderNodeTexSky`` (``SINGLE_SCATTERING`` / ``MULTIPLE_SCATTERING``):
+    ``(-cos(e) * sin(r), -cos(e) * cos(r), -sin(e))``, returning exact ``(0.0, 0.0, -1.0)``
+    at zenith (``elevation_deg == 90.0``).
+    """
+    elev = _require_float(
+        "sun_elevation_deg",
+        elevation_deg,
+        MIN_SUN_ELEVATION_DEG,
+        90.0,
+        lo_inclusive=False,
+        hi_inclusive=True,
+    )
+    rot = _require_float("sun_rotation_deg", rotation_deg, -1e6, 1e6)
+    if elev == 90.0:
+        return (0.0, 0.0, -1.0)
+    e_rad = math.radians(elev)
+    r_rad = math.radians(rot)
+    ce = math.cos(e_rad)
+    sx = -ce * math.sin(r_rad)
+    sy = -ce * math.cos(r_rad)
+    sz = -math.sin(e_rad)
+    norm = math.sqrt(sx * sx + sy * sy + sz * sz)
+    ux, uy, uz = sx / norm, sy / norm, sz / norm
+    if uz >= _MIN_SUN_NEG_Z:
+        raise ConfigValidationError(
+            f"sun_elevation_deg={elev} produces normalized z={uz:.6f} >= {_MIN_SUN_NEG_Z}."
+        )
+    return (ux, uy, uz)
+
+
+def sky_angles_from_sun_dir(sun_dir: Sequence[float]) -> tuple[float, float]:
+    """Invert a downward sun travel vector to ``(elevation_deg, rotation_deg)``.
+
+    Returns signed elevation in ``[-90.0, 90.0]`` (so night vectors remain inspectable)
+    and rotation in ``[0.0, 360.0)``.
+    """
+    if not isinstance(sun_dir, (tuple, list)) or len(sun_dir) != 3:
+        raise ConfigValidationError("sun_dir must be a 3-element tuple/list.")
+    sx = _require_float("sun_dir[0]", sun_dir[0], -1e9, 1e9)
+    sy = _require_float("sun_dir[1]", sun_dir[1], -1e9, 1e9)
+    sz = _require_float("sun_dir[2]", sun_dir[2], -1e9, 1e9)
+    norm = math.sqrt(sx * sx + sy * sy + sz * sz)
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise ConfigValidationError("sun_dir must have non-zero finite length.")
+    ux, uy, uz = sx / norm, sy / norm, sz / norm
+    elev = math.degrees(math.asin(max(-1.0, min(1.0, -uz))))
+    if elev == 0.0:
+        elev = 0.0
+    if math.hypot(ux, uy) <= 1e-12:
+        rot = 0.0
+    else:
+        rot = math.degrees(math.atan2(-ux, -uy)) % 360.0
+        if rot >= 360.0 or rot == 0.0:
+            rot = 0.0
+    return (elev, rot)
 
 
 def count_available_spectrum_modes(max_wavenumber: int, mode: str) -> int:
@@ -337,6 +410,8 @@ class SimulationConfig:
     jet: EmitterJetConfig = field(default_factory=EmitterJetConfig)
     wake: EmitterWakeConfig = field(default_factory=EmitterWakeConfig)
     foam: FoamConfig = field(default_factory=FoamConfig)
+    caustics_max_peak: float | None = None
+    grazing_blur_scale: bool = False
 
     def channel_iors(self) -> tuple[float, float, float]:
         """Return per-channel IORs (RGB IOR-offset dispersion when dispersion=True)."""
@@ -527,6 +602,17 @@ class SimulationConfig:
         _require_float("foam.splash_threshold", foam.splash_threshold, 0.0, 10.0, lo_inclusive=False)
         _require_float("foam.advect_strength", foam.advect_strength, 0.0, 5.0)
 
+        if self.caustics_max_peak is not None:
+            _require_float(
+                "caustics_max_peak",
+                self.caustics_max_peak,
+                CAUSTICS_MAX_PEAK_MIN,
+                10_000.0,
+                lo_inclusive=True,
+                hi_inclusive=True,
+            )
+        _require_bool("grazing_blur_scale", self.grazing_blur_scale)
+
     def resolve_stepping(self) -> ResolvedStepping:
         _require_int("resolution", self.resolution, _MIN_RES, _MAX_RES)
         _require_int("num_frames", self.num_frames, 1, MAX_FRAMES)
@@ -715,6 +801,8 @@ _TOP_LEVEL_KEYS = frozenset({
     "jet",
     "wake",
     "foam",
+    "caustics_max_peak",
+    "grazing_blur_scale",
 })
 _SPECTRUM_KEYS = frozenset({"enabled", "num_modes", "max_wavenumber", "amplitude_m"})
 _RAIN_KEYS = frozenset({"enabled", "rate_hz", "radius_m", "amplitude_m"})
@@ -807,6 +895,10 @@ def config_to_dict(config: SimulationConfig) -> dict[str, Any]:
             "splash_threshold": float(config.foam.splash_threshold),
             "advect_strength": float(config.foam.advect_strength),
         },
+        "caustics_max_peak": (
+            None if config.caustics_max_peak is None else float(config.caustics_max_peak)
+        ),
+        "grazing_blur_scale": bool(config.grazing_blur_scale),
     }
 
 
@@ -945,6 +1037,8 @@ def config_from_dict(data: Mapping[str, Any]) -> SimulationConfig:
         jet=jet,
         wake=wake,
         foam=foam,
+        caustics_max_peak=_get("caustics_max_peak", defaults.caustics_max_peak),
+        grazing_blur_scale=_get("grazing_blur_scale", defaults.grazing_blur_scale),
     )
     cfg.validate()
     return cfg
