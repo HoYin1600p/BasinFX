@@ -676,8 +676,10 @@ class FrameOpticsStepper:
             self._active_weights = w_r
 
     def _commit_active_cursor(self, ch: int) -> None:
-        assert self._active_cursor is not None and self._active_weights is not None
-        assert self._bathy is not None
+        if self._active_cursor is None or self._active_weights is None:
+            raise RuntimeError("Active optics cursor and weights must be initialized before commit")
+        if self._bathy is None:
+            raise RuntimeError("Bathymetry accelerator must be initialized before commit")
         gx_hit, gy_hit, converged, escaped, unconverged, max_res = self._active_cursor.results()
         w_r = self._active_weights
 

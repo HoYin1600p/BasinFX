@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import os
 import stat
@@ -53,7 +54,6 @@ from .caustics import _TIMED_SUBBATCH_MAX_RAYS, FrameOpticsStepper, prepare_bath
 from .config import (
     CAUSTICS_MAX_PEAK_WARN_LOW,
     MAX_DDA_ITERS_PER_UNIT,
-    MAX_RAYS_PER_CHUNK,
     MAX_SUBSTEPS_PER_UNIT,
     VALID_BIT_DEPTHS,
     VALID_COMPRESSIONS,
@@ -76,6 +76,7 @@ from .foam import FoamAccumulator, FoamFrameResult
 from .solver import IncrementalWaveSimulator
 
 FLOAT16_MAX: float = 65504.0
+_log = logging.getLogger(__name__)
 
 __all__ = [
     "StrictJsonError",
@@ -250,7 +251,11 @@ def write_exr(
             try:
                 out.close()
             except Exception:
-                pass
+                _log.debug(
+                    "Failed to close OpenEXR writer for %s during cleanup",
+                    tmp_path,
+                    exc_info=True,
+                )
         try:
             if tmp_path.exists():
                 os.unlink(tmp_path)
@@ -751,7 +756,8 @@ class BakeSession:
         self.close()
 
     def _complete_frame(self, frame_num: int, foam_stats: dict[str, float] | None = None) -> None:
-        assert self._cur_frame is not None and self._cur_optics is not None
+        if self._cur_frame is None or self._cur_optics is None:
+            raise RuntimeError("Current frame and optics results must be set before completing frame")
         h_rms = float(np.sqrt(np.mean(np.square(self._cur_frame.height_m.astype(np.float64)))))
         self._frame_stats.append(
             build_frame_stats_entry(
@@ -855,7 +861,10 @@ class BakeSession:
                 return True
 
             if self._state == "FOAM_WARMUP":
-                assert self._foam is not None and self._sim is not None
+                if self._foam is None or self._sim is None:
+                    raise RuntimeError(
+                        "Foam accumulator and wave simulator must be initialized in FOAM_WARMUP"
+                    )
                 more_warm, stepped = self._foam.step_ambient_warmup(max_elapsed_s=0.08)
                 self._completed_units += max(1, int(stepped))
                 if self._completed_units >= self._total_units:
@@ -871,7 +880,8 @@ class BakeSession:
                 return True
 
             if self._state in ("WARMUP", "ALIGN", "SIMULATE"):
-                assert self._sim is not None
+                if self._sim is None:
+                    raise RuntimeError("Wave simulator must be initialized before stepping")
                 frame = self._sim.step_unit(max_elapsed_s=0.08)
                 if frame is None:
                     sim_phase = self._sim.phase
@@ -922,7 +932,10 @@ class BakeSession:
                 return True
 
             if self._state == "OPTICS":
-                assert self._optics is not None and self._cur_frame is not None
+                if self._optics is None or self._cur_frame is None:
+                    raise RuntimeError(
+                        "Optics stepper and current frame must be initialized in OPTICS"
+                    )
                 more = self._optics.step_chunk(
                     max_dda_iters=MAX_DDA_ITERS_PER_UNIT,
                     max_elapsed_s=0.10,
@@ -988,7 +1001,10 @@ class BakeSession:
                     else:
                         self._complete_frame(frame_num, foam_stats=None)
                 else:
-                    assert self._cur_foam is not None
+                    if self._cur_foam is None:
+                        raise RuntimeError(
+                            "Current foam result must be available when writing foam EXR"
+                        )
                     out_p = stage_dir / (FOAM_PATTERN % frame_num)
                     attribs = dict(base_attribs, **{"hoy:channel_kind": "foam"})
                     write_exr(

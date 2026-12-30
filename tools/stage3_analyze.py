@@ -429,8 +429,10 @@ def analyze_projection_checks(
     """Check projection-specific parity, shaded-ROI invariance, and SHADER_PROJECTION gates."""
     parity_ok = abs(flat_parity_ratio - 1.0) <= 0.05
     if mode in ("GOBO_PLUS_ABSORPTION", "LIGHT_GOBO"):
-        assert shaded_diff_rms is not None and sigma_mc_shaded is not None
-        assert sunlit_diff_rms is not None and sigma_mc_sunlit is not None
+        if shaded_diff_rms is None or sigma_mc_shaded is None:
+            raise RuntimeError("shaded_diff_rms and sigma_mc_shaded are required for gobo parity checks")
+        if sunlit_diff_rms is None or sigma_mc_sunlit is None:
+            raise RuntimeError("sunlit_diff_rms and sigma_mc_sunlit are required for gobo parity checks")
         shaded_ok = shaded_diff_rms <= 2.5 * sigma_mc_shaded
         sunlit_ok = sunlit_diff_rms >= max(0.03, 10.0 * sigma_mc_sunlit)
         return {

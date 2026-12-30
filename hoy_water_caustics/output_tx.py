@@ -25,7 +25,6 @@ from ._recovery import (
     remove_stage_dir_safe,
     try_acquire_lock,
     validate_target_path,
-    verify_stage_dir_safe,
     write_journal,
 )
 from .config import (
@@ -343,7 +342,8 @@ class OutputTransaction:
         return bool(self._pending_verify)
 
     def _update_journal_phase(self, phase: str) -> None:
-        assert self._journal_record is not None and self._journal_path is not None
+        if self._journal_record is None or self._journal_path is None:
+            raise RuntimeError("Transaction journal record and path must be initialized")
         updated = dict(self._journal_record)
         updated["phase"] = phase
         write_journal(self._journal_path, updated)
@@ -361,11 +361,16 @@ class OutputTransaction:
         if self._committed:
             raise OutputDirectoryUnsafeError("OutputTransaction already committed")
 
-        assert self._canonical_target is not None
-        assert self._stage_dir is not None
-        assert self._backup_dir is not None
-        assert self._trash_dir is not None
-        assert self._journal_path is not None
+        if self._canonical_target is None:
+            raise RuntimeError("Transaction canonical target must be initialized before commit")
+        if self._stage_dir is None:
+            raise RuntimeError("Transaction stage directory must be initialized before commit")
+        if self._backup_dir is None:
+            raise RuntimeError("Transaction backup directory must be initialized before commit")
+        if self._trash_dir is None:
+            raise RuntimeError("Transaction trash directory must be initialized before commit")
+        if self._journal_path is None:
+            raise RuntimeError("Transaction journal path must be initialized before commit")
 
         # Ensure all prior-target EXR ownership headers were verified
         while self.step_preflight():

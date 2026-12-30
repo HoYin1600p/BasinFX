@@ -240,7 +240,10 @@ class FoamAccumulator:
             if self._first_crest is None:
                 self._first_crest = cur_c
             else:
-                assert self._prev_crest is not None
+                if self._prev_crest is None:
+                    raise RuntimeError(
+                        "Previous crest foam frame must be recorded before step RMS diff"
+                    )
                 diff = cur_c.astype(np.float64) - self._prev_crest.astype(np.float64)
                 self._interior_step_rms.append(math.sqrt(float(np.mean(diff * diff))))
             self._prev_crest = cur_c
@@ -392,7 +395,8 @@ class FoamAccumulator:
             self._warm_schedule = None
             self._warm_buf = None
             return False, 0
-        assert self._warm_x_grid is not None and self._warm_y_grid is not None and self._warm_buf is not None
+        if self._warm_x_grid is None or self._warm_y_grid is None or self._warm_buf is None:
+            raise RuntimeError("Ambient foam warmup grids and buffer must be initialized")
         deadline = None if max_elapsed_s is None else (time.perf_counter() + float(max_elapsed_s))
         n = int(self._config.num_frames)
         stepped = 0
@@ -443,7 +447,8 @@ class FoamAccumulator:
     def step_frame(self, height_m: np.ndarray) -> FoamFrameResult:
         """Advance one frame and return the packed linear RGB foam/splash mask."""
         res = self._step_internal(height_m, build_output=True)
-        assert res is not None
+        if res is None:
+            raise RuntimeError("Expected foam frame result when build_output=True")
         return res
 
 

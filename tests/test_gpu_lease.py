@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import time
@@ -45,7 +45,7 @@ class TestGpuLeaseAndJobRunner(unittest.TestCase):
                     self.assertTrue(info["owns_lock"])
                     self.assertEqual(Path(str(info["lock_path"])), lock_path)
                     # Contending subprocess must exit 75 without touching production lock.
-                    proc = subprocess.run(
+                    proc = subprocess.run(  # nosec B603
                         [
                             sys.executable,
                             "-B",
@@ -515,7 +515,7 @@ class TestGpuLeaseAndJobRunner(unittest.TestCase):
             verify_stage3_gpu.Path, "home", return_value=Path("/home/ProfileDir") if os.name != "nt" else Path(r"C:\Users\ProfileDir")
         ), mock.patch.dict(os.environ, {"USER": "OtherLogin", "USERNAME": ""}):
             sep = "/" if os.name != "nt" else "\\"
-            sample = f"/tmp/OtherLogin/item{sep}file"
+            sample = f"/tmp/OtherLogin/item{sep}file"  # nosec B108
             redacted = verify_stage3_gpu._redact_private_paths(sample)
             self.assertNotIn("OtherLogin", redacted)
             self.assertIn("<USER>", redacted)
@@ -764,8 +764,8 @@ class TestGpuLeaseAndJobRunner(unittest.TestCase):
                 sample2 = "/home/ProfileDir/a /tmp/ProfileDir/b /tmp/OtherLogin/c"
                 redacted2 = verify_stage3_gpu._redact_private_paths(sample2)
                 self.assertIn("<USER_HOME>/a", redacted2)
-                self.assertIn("/tmp/<USER>/b", redacted2)
-                self.assertIn("/tmp/<USER>/c", redacted2)
+                self.assertIn("/tmp/<USER>/b", redacted2)  # nosec B108
+                self.assertIn("/tmp/<USER>/c", redacted2)  # nosec B108
 
         # (a2) Busy custom lock path inside mocked Path.home() is redacted in stderr.
         with tempfile.TemporaryDirectory() as tmp_busy:

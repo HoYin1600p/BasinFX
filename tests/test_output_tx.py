@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import unittest
@@ -30,7 +30,6 @@ from hoy_water_caustics.output_tx import (
     STAGE_MARKER_FILENAME,
     TX_JOURNAL_SUFFIX,
     OutputDirectoryExistsError,
-    OutputDirectoryLockedError,
     OutputDirectoryRecoveryError,
     OutputDirectoryUnsafeError,
     OutputTransaction,
@@ -309,7 +308,7 @@ class TestOutputTransactionRecoveryMatrix(unittest.TestCase):
                     "    sys.exit(0)\n"
                     "sys.exit(9)\n"
                 )
-                proc = subprocess.run(
+                proc = subprocess.run(  # nosec B603
                     [sys.executable, "-B", "-c", code],
                     cwd=str(repo_root),
                     env=env,

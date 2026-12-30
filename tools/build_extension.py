@@ -6,7 +6,7 @@ import argparse
 import ast
 import os
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import tomllib
@@ -148,8 +148,8 @@ def _isolated_env(temp_root: Path) -> dict[str, str]:
 
 def _run_blender_ext(blender_exe: Path, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     cmd = [str(blender_exe), "--factory-startup", "--command", "extension", *args]
-    proc = subprocess.run(
-        cmd,
+    proc = subprocess.run(  # nosec B603
+        cmd,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         capture_output=True,
         text=True,
         env=env,
